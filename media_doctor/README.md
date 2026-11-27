@@ -44,9 +44,14 @@ fixed show as failed in Unmanic's history.
   (every file gets a full decode in a worker; slow on a big library, but it
   is the real "watch everything" pass).
 - **Worker check**: *Full decode* (default) or *Quick*.
+- **Paths to skip** (default `_original, _broken`): a plain name skips any
+  folder or file of that name anywhere in the path; a pattern with `*` or `/`
+  is matched against the whole path (`*/Extras/*`, `/library/movie/`). Case
+  does not matter. Skipped files are never queued or changed.
 - Re-encode choices: encoder (match the source by default), CRF, preset,
   audio encoder, container for fixed files.
-- **Overseer URL and token**: each result goes to Overseer's `/api/ingest`
+- **Overseer URL and token** (e.g. `http://overseer:8099`; Unmanic must share a
+  Docker network with Overseer): each result goes to Overseer's `/api/ingest`
   as `import:unmanic` (make a token with
   `docker exec overseer /overseer token add unmanic ingest`).
 

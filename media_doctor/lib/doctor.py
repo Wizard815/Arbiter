@@ -26,6 +26,7 @@ Progress is printed as `progress: NN` lines, which the Unmanic plugin reads.
 import argparse
 import json
 import os
+import fnmatch
 import re
 import shutil
 import signal
@@ -34,7 +35,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 DEFAULTS = {
     "ffmpeg": "ffmpeg",
@@ -56,6 +57,44 @@ DEFAULTS = {
     "verify": True,
     "min_duration_ratio": 0.97,   # a fix may not lose more than this
 }
+
+# --------------------------------------------------------------------------
+# Paths to leave alone
+# --------------------------------------------------------------------------
+
+GLOB_CHARS = set("*?[")
+
+
+def exclude_patterns(value):
+    """Turn a setting (comma or newline separated text, or a list) into patterns."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        value = re.split(r"[,\n]", value)
+    return [p.strip() for p in value if p and p.strip()]
+
+
+def is_excluded(path, patterns):
+    """True when `path` matches one of `patterns` (case-insensitive).
+
+    A plain name such as `_original` matches any folder or file of that name
+    anywhere in the path. A pattern with `*`, `?`, `[` or `/` is a glob
+    matched against the whole absolute path, e.g. `*/Extras/*` or
+    `/library/movie/*` (a pattern ending in `/` covers everything below it)."""
+    pats = exclude_patterns(patterns)
+    if not pats:
+        return False
+    full = os.path.abspath(path).replace("\\", "/").lower()
+    parts = [p for p in full.split("/") if p]
+    for pat in pats:
+        p = pat.replace("\\", "/").lower()
+        if GLOB_CHARS & set(p) or "/" in p:
+            if fnmatch.fnmatchcase(full, p) or fnmatch.fnmatchcase(full, p.rstrip("/") + "/*"):
+                return True
+        elif p in parts:
+            return True
+    return False
+
 
 # --------------------------------------------------------------------------
 # Sorting ffmpeg's messages

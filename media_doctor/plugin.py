@@ -59,6 +59,7 @@ class Settings(PluginSettings):
         "audio_encoder":       "match",
         "output_container":    "keep",
         "extensions":          "mkv,mp4,m4v,avi,mov,ts,m2ts,mts,wmv,webm,mpg,mpeg,flv,divx,ogm",
+        "exclude":             "_original, _broken",
         "ffmpeg":              "ffmpeg",
         "ffprobe":             "ffprobe",
         "overseer_url":        "",
@@ -150,10 +151,16 @@ class Settings(PluginSettings):
                 ],
             },
             "extensions": {"label": "File extensions to check (comma separated)"},
+            "exclude": {
+                "label":       "Paths to skip (comma separated)",
+                "description": "A plain name skips any folder or file of that name, e.g. _original. "
+                               "A pattern with * or / is matched against the whole path, e.g. */Extras/* "
+                               "or /library/movie/. Case does not matter.",
+            },
             "ffmpeg": {"label": "ffmpeg command or path"},
             "ffprobe": {"label": "ffprobe command or path"},
             "overseer_url": {
-                "label":       "Overseer URL (optional), e.g. http://overseer:8090",
+                "label":       "Overseer URL (optional), e.g. http://overseer:8099",
                 "description": "Each result is sent to Overseer's /api/ingest as source import:unmanic.",
             },
             "overseer_token": {"label": "Overseer ingest token (ovs_...)"},
@@ -198,7 +205,9 @@ def _cfg(settings, check):
 
 def _wanted(settings, path):
     exts = {e.strip().lower().lstrip(".") for e in (settings.get_setting("extensions") or "").split(",") if e.strip()}
-    return os.path.splitext(path)[1].lower().lstrip(".") in exts
+    if os.path.splitext(path)[1].lower().lstrip(".") not in exts:
+        return False
+    return not doctor.is_excluded(path, settings.get_setting("exclude"))
 
 
 def _key(path):

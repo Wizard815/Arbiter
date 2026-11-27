@@ -169,5 +169,26 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(counts[("corrupt", 2)], 1)
 
 
+class TestExclude(unittest.TestCase):
+    def test_Plain_name_matches_a_folder_anywhere(self):
+        pats = "_original, _broken"
+        self.assertTrue(doctor.is_excluded("/library/show/_original/X/Season 1/a.mkv", pats))
+        self.assertTrue(doctor.is_excluded("/library/show/X/_Broken/a.mkv", pats))
+        self.assertFalse(doctor.is_excluded("/library/show/X_original/a.mkv", pats))
+        self.assertFalse(doctor.is_excluded("/library/show/Golden Kamuy/Season 2/a.mkv", pats))
+
+    def test_Globs_match_the_whole_path(self):
+        self.assertTrue(doctor.is_excluded("/library/movie/A (2001)/Extras/b.mkv", "*/extras/*"))
+        self.assertTrue(doctor.is_excluded("/library/movie/A (2001)/a.mkv", "/library/movie/"))
+        self.assertTrue(doctor.is_excluded("/library/movie/A/a.sample.mkv", "*.sample.mkv"))
+        self.assertFalse(doctor.is_excluded("/library/show/A/a.mkv", "/library/movie/"))
+
+    def test_Empty_or_list_settings(self):
+        self.assertFalse(doctor.is_excluded("/library/x/a.mkv", ""))
+        self.assertFalse(doctor.is_excluded("/library/x/a.mkv", None))
+        self.assertTrue(doctor.is_excluded("/library/x/trailers/a.mkv", ["Trailers"]))
+        self.assertEqual(doctor.exclude_patterns(" a ,\n b,, "), ["a", "b"])
+
+
 if __name__ == "__main__":
     unittest.main()

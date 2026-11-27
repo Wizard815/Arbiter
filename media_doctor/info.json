@@ -16,5 +16,5 @@
         "on_worker_process": 0
     },
     "tags": "ffmpeg,ffprobe,repair,corruption,health check,library management,worker",
-    "version": "0.1.0"
+    "version": "0.1.1"
 }
