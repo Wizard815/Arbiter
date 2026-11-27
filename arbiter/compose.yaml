@@ -1,0 +1,38 @@
+# docker compose -f arbiter/compose.yaml up -d --build   (from the repository root)
+# Paths below are for Wizard's Unraid server; adjust the volumes for another host.
+name: arbiter
+services:
+  arbiter:
+    build:
+      context: ..
+      dockerfile: arbiter/Dockerfile
+    image: arbiter:local
+    container_name: arbiter
+    restart: unless-stopped
+    runtime: nvidia                      # only so nvidia-smi can read the P4's load and VRAM
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: utility
+      TZ: America/New_York
+    ports:
+      - "8116:8095"
+    networks: [plexnet, ai_net]
+    volumes:
+      - ../data:/config                  # profile.toml and arbiter.db
+      # the same library paths Unmanic sees, read only
+      - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Show:/library/anime-show:ro
+      - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Movie:/library/anime-movie:ro
+      - /mnt/user/OnePiece/MediaPlundered/Media/Cartoon-Show:/library/cartoon-show:ro
+      - /mnt/user/OnePiece/MediaPlundered/Media/Cartoon-Movie:/library/cartoon-movie:ro
+      - /mnt/user/OnePiece/MediaPlundered/Media/Show:/library/show:ro
+      - /mnt/user/OnePiece/MediaPlundered/Media/Movie:/library/movie:ro
+      # API keys are read from the apps' own config files, read only
+      - /mnt/user/appdata/binhex-sonarr/config.xml:/keys/sonarr.xml:ro
+      - /mnt/user/appdata/binhex-radarr/config.xml:/keys/radarr.xml:ro
+      - /mnt/user/appdata/binhex-readarr/config.xml:/keys/readarr.xml:ro
+      - /mnt/user/appdata/seerr/settings.json:/keys/seerr.json:ro
+networks:
+  plexnet:
+    external: true
+  ai_net:
+    external: true

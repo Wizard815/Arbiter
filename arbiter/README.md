@@ -1,0 +1,30 @@
+# Arbiter (service)
+
+A small always-on service that keeps the media library healthy and Unmanic
+inside its limits. One profile file (`data/profile.toml`, see
+`profile.example.toml`) says what it watches and every limit it keeps.
+
+| Part | What it does |
+|---|---|
+| **Governor** (every 10 s) | Reads whole-server CPU (`/proc/stat`), GPU load and VRAM (`nvidia-smi`). Keeps Unmanic at or under `max_workers` slots. Over a limit: removes idle slots so no new task starts, then pauses the newest worker (one per 30 s); if VRAM stays over for 3 minutes with its workers paused, terminates the newest paused one (pausing keeps VRAM) and queues that file again later. When every reading is 10 points under its limit for a minute, it resumes the workers it paused, then adds slots back one at a time. Pauses you make by hand are left alone. |
+| **Scanner** | Walks the libraries and quick-checks each file with Media Doctor's checks (ffprobe + five short decodes), only while the governor says there is room. Damaged files are sent once to Unmanic's repair library (Media Doctor does a full decode and fixes what it can); still damaged afterwards means "needs a redownload". Each day `deep_checks_per_day` healthy files also get a full Media Doctor decode, so the whole library is fully checked over time. Files are checked again after `recheck_days` or when they change. `_original` and `_broken` are skipped. |
+| **Auditor** (every 6 h) | Sonarr series and Radarr movies are classed anime / cartoon / live action and must sit in that class's root folder. Class comes from a per-title override in the profile, then a class tag you added (tags that the apps' own auto-tagging adds because of the folder do not count), then genres plus original language (Japanese animation is anime). Also: files much shorter than the runtime the app expects, Seerr requests approved but never sent or failed, Seerr without a default server, and each app's own health errors. `action = "report"` only reports; `"fix"` has Sonarr/Radarr move misplaced titles (files move), at most `max_moves_per_run` per run. |
+| **Status page** | `http://SERVER:8116/` (JSON at `/status` and `/findings`). |
+
+## Run
+
+```
+cp arbiter/profile.example.toml data/profile.toml   # then edit
+docker compose -f arbiter/compose.yaml up -d --build
+docker compose -f arbiter/compose.yaml run --rm --no-deps arbiter python -m arbiter --audit-once
+```
+
+The compose file mounts the libraries read only at the paths Unmanic uses,
+reads API keys from the apps' own config files (read only), joins `plexnet`
+(Unmanic) and `ai_net`, and uses the NVIDIA runtime only so `nvidia-smi` can
+read the GPU.
+
+## Tests
+
+`cd arbiter && python3 -m unittest discover -s tests -v` (governor decisions,
+classification, auto-tag handling, runtimes; no network).

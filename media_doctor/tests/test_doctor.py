@@ -169,6 +169,39 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(counts[("corrupt", 2)], 1)
 
 
+class TestFalseAlarms(unittest.TestCase):
+    def test_Subtitle_and_font_complaints_are_not_broken_streams(self):
+        t = doctor.Tally({"h264": [0]}, non_av={3, 46})
+        t.feed("[matroska,webm @ 0x5] Could not find codec parameters for stream 3 "
+               "(Subtitle: hdmv_pgs_subtitle (pgssub)): unspecified size")
+        t.feed("[matroska,webm @ 0x5] Unsupported codec with id 98304 for input stream 46")
+        self.assertEqual(t.as_list(), [])
+        t.feed("[matroska,webm @ 0x5] Could not find codec parameters for stream 1 (Audio: none)")
+        self.assertEqual([f["kind"] for f in t.as_list()], ["broken_stream"])
+
+    def test_Probe_warnings_about_subtitles_are_ignored(self):
+        info = {"ok": True, "error": None, "format": {"duration": "60"},
+                "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                            {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+                            {"index": 2, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"}],
+                "warnings": ["Could not find codec parameters for stream 2 (Subtitle: hdmv_pgs_subtitle): unspecified size"]}
+        self.assertEqual(doctor.probe_findings(info), [])
+
+    def test_Reference_errors_after_a_seek_are_not_corruption(self):
+        t = doctor.Tally({"h264": [0]})
+        t.after_seek = True
+        t.feed("[h264 @ 0x56] mmco: unref short failure")
+        self.assertEqual(t.as_list(), [])
+        t.after_seek = False
+        t.feed("[h264 @ 0x56] mmco: unref short failure")
+        self.assertEqual([f["kind"] for f in t.as_list()], ["corrupt"])
+
+    def test_Video_without_audio_is_reported(self):
+        info = {"ok": True, "error": None, "format": {"duration": "60"}, "warnings": [],
+                "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 640, "height": 360}]}
+        self.assertEqual([f["kind"] for f in doctor.probe_findings(info)], ["no_audio"])
+
+
 class TestExclude(unittest.TestCase):
     def test_Plain_name_matches_a_folder_anywhere(self):
         pats = "_original, _broken"

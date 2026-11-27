@@ -1,0 +1,77 @@
+# Arbiter profile: everything it watches and every limit it keeps.
+# Copy to data/profile.toml and edit. Restart the container after a change.
+name = "homelab"
+
+[unmanic]
+url = "http://unmanic:8888"
+repair_library_id = 7          # library whose flow runs Media Doctor
+worker_group_id = 1
+max_pending_repairs = 4        # never more than this many repair jobs waiting
+
+[limits]
+max_workers = 4                # Unmanic worker slots, all libraries together
+cpu_percent = 60               # whole server
+gpu_percent = 60
+vram_percent = 50
+gpu_index = 0                  # nvidia-smi index of the P4
+interval_seconds = 10
+calm_margin = 10               # undo throttling only when every reading is this far under its limit
+calm_seconds = 60
+over_grace_seconds = 30
+vram_terminate_after_seconds = 180
+
+[scan]
+enabled = true
+roots = ["/library/anime-show", "/library/anime-movie", "/library/cartoon-show",
+         "/library/cartoon-movie", "/library/show", "/library/movie"]
+exclude = ["_original", "_broken"]
+threads = 2
+recheck_days = 90
+deep_checks_per_day = 20       # healthy files sent for a full Media Doctor decode each day
+
+[audit]
+enabled = true
+interval_hours = 6
+action = "report"              # "fix" lets Sonarr/Radarr move misplaced titles (files move too)
+max_moves_per_run = 2
+runtime_min_ratio = 0.5        # a file shorter than half the expected runtime is reported
+stuck_request_hours = 6
+
+[audit.roots.sonarr]
+anime = "/media/Anime-Show"
+cartoon = "/media/Cartoon-Show"
+live = "/media/Show"
+
+[audit.roots.radarr]
+anime = "/media/Anime-Movie"
+cartoon = "/media/Cartoon-Movie"
+live = "/media/Movie"
+
+[audit.tags.sonarr]            # a title carrying one of these tags is that class
+anime = "anime"
+cartoon = "cartoon"
+
+[audit.tags.radarr]
+cartoon = "cartoon"
+
+[audit.overrides]              # "Title" or "Title (Year)" = "anime" | "cartoon" | "live"
+# "RWBY" = "anime"
+
+[apps.sonarr]
+url = "http://192.168.20.5:8200"
+key_file = "/keys/sonarr.xml"
+
+[apps.radarr]
+url = "http://192.168.20.5:8201"
+key_file = "/keys/radarr.xml"
+
+[apps.readarr]
+url = "http://192.168.20.5:8202"
+key_file = "/keys/readarr.xml"
+
+[apps.seerr]
+url = "http://192.168.20.5:5055"
+key_file = "/keys/seerr.json"
+
+[web]
+port = 8095

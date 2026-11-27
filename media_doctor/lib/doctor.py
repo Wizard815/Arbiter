@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 DEFAULTS = {
     "ffmpeg": "ffmpeg",
@@ -138,6 +138,19 @@ IGNORE = re.compile(
     r"SEI type|unknown SEI|User data unregistered|"
     r"Last message repeated", re.I)
 
+# Decoding that starts in the middle of a file (a quick check's pieces) meets
+# frames whose references came before the seek point; these lines are the
+# decoder saying so, not damage.
+SEEK_BENIGN = re.compile(
+    r"mmco: unref short failure|co located POCs unavailable|"
+    r"reference picture missing|Missing reference picture|"
+    r"number of reference frames \(\d+\+\d+\) exceeds max|"
+    r"Frame num gap|no frame!", re.I)
+
+# "for stream 3", "for input stream 46": which stream a demuxer complaint is about
+COMPLAINT_STREAM = re.compile(r"for (?:input )?stream #?(?:\d+:)?(\d+)", re.I)
+NON_AV_WORDS = re.compile(r"\((?:Subtitle|Attachment|Data):", re.I)
+
 STREAM_PREFIX = re.compile(r"^\[(?:v|a|s|d|t)?ist#\d+:(\d+)(?:/[\w-]+)? @")
 STREAM_MSG = re.compile(r"(?:stream|Stream) #?\d+:(\d+)")
 CODEC_PREFIX = re.compile(r"^\[([\w.,-]+) @ 0x[0-9a-f]+\]")
@@ -167,6 +180,22 @@ def classify(line):
     return None
 
 
+def about_non_av(line, non_av):
+    """True when a complaint is about a subtitle, attachment or data stream.
+
+    Media Doctor never decodes those, and ffprobe routinely says it "could not
+    find codec parameters" for image subtitles (PGS) or fonts, so such lines
+    are not damage."""
+    if NON_AV_WORDS.search(line):
+        return True
+    m = COMPLAINT_STREAM.search(line)
+    return bool(m and int(m.group(1)) in non_av)
+
+
+def non_av_streams(info):
+    return {s.get("index") for s in info.get("streams", []) if s.get("codec_type") not in ("video", "audio")}
+
+
 def stream_of(line, codec_streams):
     """Which input stream a message is about, if we can tell."""
     m = STREAM_PREFIX.match(line)
@@ -189,13 +218,15 @@ def stream_of(line, codec_streams):
 class Tally:
     """Counts problems by kind and stream, keeping a few sample lines."""
 
-    def __init__(self, codec_streams, max_samples=30):
+    def __init__(self, codec_streams, max_samples=30, non_av=()):
         self.codec_streams = codec_streams
         self.counts = {}      # (kind, stream or None) -> count
         self.samples = []
         self.max_samples = max_samples
         self.last_key = None
         self.lines = 0
+        self.non_av = set(non_av)
+        self.after_seek = False   # set while decoding a piece that did not start at 0
 
     def feed(self, line):
         line = line.rstrip()
@@ -208,6 +239,10 @@ class Tally:
                 self.counts[key] = self.counts.get(key, 0) + int(rep.group(1))
             return
         kind = classify(line)
+        if kind == "broken_stream" and about_non_av(line, self.non_av):
+            kind = None
+        if kind and self.after_seek and SEEK_BENIGN.search(line):
+            kind = None
         if not kind:
             self.last_key = None
             return
@@ -339,6 +374,11 @@ def probe_findings(info):
     if not any(is_av(s) for s in streams):
         out.append({"kind": "broken_stream", "stream": None, "count": 1,
                     "detail": "no audio or video stream"})
+    elif any(s.get("codec_type") == "video" and is_av(s) for s in streams) and \
+            not any(s.get("codec_type") == "audio" for s in streams):
+        # a video with no sound at all: nothing to repair, but worth knowing
+        out.append({"kind": "no_audio", "stream": None, "count": 1,
+                    "detail": "the file has video but no audio track"})
     for s in streams:
         i, t, codec = s.get("index"), s.get("codec_type"), s.get("codec_name")
         why = None
@@ -354,8 +394,11 @@ def probe_findings(info):
     if media_duration(info) is None:
         out.append({"kind": "index", "stream": None, "count": 1,
                     "detail": "the container does not say how long it is"})
+    non_av = non_av_streams(info)
     for w in info["warnings"]:
         kind = classify(w)
+        if kind == "broken_stream" and about_non_av(w, non_av):
+            continue
         if kind:
             out.append({"kind": kind, "stream": None, "count": 1, "detail": w[:300]})
     return out
@@ -378,7 +421,7 @@ def codec_map(info):
 def decode_check(path, info, cfg, progress=None):
     """Decode audio and video to nowhere and sort every complaint."""
     duration = media_duration(info) or 0.0
-    tally = Tally(codec_map(info))
+    tally = Tally(codec_map(info), non_av=non_av_streams(info))
     base = [cfg["ffmpeg"], "-nostdin", "-hide_banner", "-nostats", "-v", "warning",
             "-progress", "pipe:1"]
     threads = ["-threads", str(cfg["decode_threads"])] if cfg["decode_threads"] else []
@@ -399,7 +442,9 @@ def decode_check(path, info, cfg, progress=None):
             def piece(f, k=k):
                 if progress:
                     progress((k + f) / len(points))
+            tally.after_seek = start > 0
             rc, reached = run_ffmpeg(cmd, seg, tally.feed, piece)
+            tally.after_seek = False
             rcs.append(rc)
             reached_total += reached
             if k == len(points) - 1 and reached < min(seg, duration - start) * 0.5:

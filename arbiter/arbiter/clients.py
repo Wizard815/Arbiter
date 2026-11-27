@@ -1,0 +1,113 @@
+"""Small JSON clients for Unmanic, the *arr apps and Seerr (standard library only)."""
+import json
+import re
+import urllib.error
+import urllib.request
+
+
+class ApiError(Exception):
+    pass
+
+
+def _call(method, url, body=None, headers=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"Accept": "application/json"}
+    if data is not None:
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raise ApiError("%s %s -> HTTP %s: %s" % (method, url.split("?")[0], e.code, e.read()[:300])) from None
+    except (urllib.error.URLError, OSError) as e:
+        raise ApiError("%s %s -> %s" % (method, url.split("?")[0], e)) from None
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {"raw": raw[:300].decode(errors="replace")}
+
+
+def read_key(path):
+    """API key from an *arr config.xml or Seerr's settings.json."""
+    with open(path) as f:
+        text = f.read()
+    if path.endswith(".json"):
+        return json.loads(text)["main"]["apiKey"]
+    m = re.search(r"<ApiKey>([^<]+)</ApiKey>", text)
+    if not m:
+        raise ValueError("no <ApiKey> in %s" % path)
+    return m.group(1)
+
+
+class Unmanic:
+    def __init__(self, url):
+        self.base = url.rstrip("/") + "/unmanic/api/v2"
+
+    def get(self, path):
+        return _call("GET", self.base + path)
+
+    def post(self, path, body=None):
+        return _call("POST", self.base + path, body if body is not None else {})
+
+    def workers(self):
+        return self.get("/workers/status").get("workers_status", [])
+
+    def worker_group(self, gid):
+        return self.post("/settings/worker_group/read", {"id": gid})
+
+    def set_worker_count(self, gid, n):
+        g = self.worker_group(gid)
+        g = {k: g[k] for k in ("id", "locked", "name", "number_of_workers", "worker_event_schedules", "tags")}
+        g["number_of_workers"] = int(n)
+        return self.post("/settings/worker_group/write", g)
+
+    def pause(self, wid):
+        return self.post("/workers/worker/pause", {"worker_id": wid})
+
+    def resume(self, wid):
+        return self.post("/workers/worker/resume", {"worker_id": wid})
+
+    def terminate(self, wid):
+        return self.post("/workers/worker/terminate", {"worker_id": wid})
+
+    def libraries(self):
+        return self.get("/settings/libraries").get("libraries", [])
+
+    def pending_count(self, library_id=None):
+        body = {"start": 0, "length": 1}
+        if library_id is not None:
+            body["library_ids"] = [library_id]
+        r = self.post("/pending/tasks", body)
+        return int(r.get("recordsFiltered", r.get("recordsTotal", 0)))
+
+    def queue(self, path, library_id):
+        return self.post("/pending/create", {"path": path, "library_id": library_id})
+
+
+class Arr:
+    """Sonarr (v3 API), Radarr (v3) or Readarr (v1)."""
+
+    def __init__(self, kind, url, key):
+        self.kind = kind
+        ver = "v1" if kind in ("readarr", "prowlarr") else "v3"
+        self.base = "%s/api/%s" % (url.rstrip("/"), ver)
+        self.h = {"X-Api-Key": key}
+
+    def get(self, path):
+        return _call("GET", self.base + path, headers=self.h, timeout=120)
+
+    def put(self, path, body):
+        return _call("PUT", self.base + path, body, headers=self.h, timeout=120)
+
+
+class Seerr:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/api/v1"
+        self.h = {"X-Api-Key": key}
+
+    def get(self, path):
+        return _call("GET", self.base + path, headers=self.h)
