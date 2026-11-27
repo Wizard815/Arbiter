@@ -1,0 +1,15 @@
+# Arbiter
+
+Unmanic plugins for Wizard's homelab.
+
+| Plugin | What it does |
+|---|---|
+| [Media Doctor](media_doctor/README.md) (`media_doctor`) | probes and decodes media like a player would, finds corruption, broken streams, bad timestamps and truncated files, and repairs what it can |
+
+Build the zip to upload to Unmanic with `./build.sh`, then:
+
+```
+curl -F fileName=@media_doctor.zip http://UNRAID:8888/unmanic/api/v2/upload/plugin/file
+```
+
+Tests: `cd media_doctor && python3 -m unittest discover -s tests -v` (needs ffmpeg with libx264).

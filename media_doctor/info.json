@@ -1,0 +1,20 @@
+{
+    "author": "Wizard815",
+    "compatibility": [
+        2
+    ],
+    "description": "Finds damaged media by probing and decoding it like a player would (corruption, broken streams, bad timestamps, truncated files), then repairs what it can: a remux, new timestamps, dropping a broken stream, or re-encoding only the damaged streams. Each fix is checked again and kept only if it is better.",
+    "icon": "",
+    "id": "media_doctor",
+    "name": "Media Doctor: find and fix broken media",
+    "platform": [
+        "all"
+    ],
+    "priorities": {
+        "on_library_management_file_test": 5,
+        "on_postprocessor_task_results": 0,
+        "on_worker_process": 0
+    },
+    "tags": "ffmpeg,ffprobe,repair,corruption,health check,library management,worker",
+    "version": "0.1.0"
+}

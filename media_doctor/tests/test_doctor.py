@@ -1,0 +1,173 @@
+"""
+Breaks small test files on purpose and checks that Media Doctor finds and
+fixes them. Needs ffmpeg and ffprobe with libx264.
+
+    python3 -m unittest discover -s tests -v
+"""
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import doctor  # noqa: E402
+
+doctor.Log.quiet = True
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y"] + list(args), check=True)
+
+
+def cut(src, dst, fraction):
+    with open(src, "rb") as f:
+        data = f.read()
+    with open(dst, "wb") as f:
+        f.write(data[: int(len(data) * fraction)])
+
+
+def scribble(path, spots, seed=1):
+    rnd = random.Random(seed)
+    n = os.path.getsize(path)
+    with open(path, "r+b") as f:
+        for _ in range(spots):
+            f.seek(rnd.randint(n // 5, n - 2000))
+            f.write(bytes(rnd.getrandbits(8) for _ in range(64)))
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class TestDoctor(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="media-doctor-")
+        cls.good = cls.p("good.mkv")
+        ff("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-f", "lavfi",
+           "-i", "sine=f=440:sample_rate=48000", "-t", "20", "-c:v", "libx264",
+           "-preset", "veryfast", "-c:a", "aac", "-shortest", cls.good)
+        cls.good_mp4 = cls.p("good.mp4")
+        ff("-i", cls.good, "-c", "copy", "-movflags", "+faststart", cls.good_mp4)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    @classmethod
+    def p(cls, name):
+        return os.path.join(cls.dir, name)
+
+    def cfg(self, **kw):
+        c = dict(doctor.DEFAULTS)
+        c.update(kw)
+        return c
+
+    def fix(self, src, **kw):
+        out = src + ".fixed" + os.path.splitext(src)[1]
+        report = doctor.run(src, out, self.cfg(**kw), src + ".json")
+        with open(src + ".json") as f:
+            self.assertEqual(json.load(f)["status"], report["status"])
+        return report, out
+
+    def kinds(self, report):
+        return {f["kind"] for f in report["findings"]}
+
+    def test_Doctor_clean_file_is_left_alone(self):
+        report, out = self.fix(self.good)
+        self.assertEqual(report["status"], "clean")
+        self.assertFalse(os.path.exists(out))
+
+    def test_Doctor_corrupt_streams_are_reencoded(self):
+        src = self.p("corrupt.mkv")
+        shutil.copy(self.good, src)
+        scribble(src, 40)
+        report, out = self.fix(src)
+        self.assertIn("corrupt", self.kinds(report))
+        self.assertEqual(report["status"], "fixed", report.get("attempts"))
+        self.assertTrue(report["attempts"][0]["plan"]["reencode"])
+        info, check, findings = doctor.examine(out, self.cfg())
+        self.assertEqual([f for f in findings if f["kind"] in doctor.SERIOUS], [])
+
+    def test_Doctor_truncated_mkv_is_remuxed_not_reencoded(self):
+        src = self.p("trunc.mkv")
+        cut(self.good, src, 0.6)
+        report, out = self.fix(src)
+        self.assertIn("truncated", self.kinds(report))
+        self.assertEqual(report["status"], "fixed")
+        self.assertEqual(report["attempts"][0]["plan"]["reencode"], [])
+        info = doctor.probe(out, self.cfg())
+        self.assertLess(doctor.media_duration(info), 15)  # the index tells the truth now
+
+    def test_Doctor_truncated_faststart_mp4_is_fixed(self):
+        src = self.p("trunc.mp4")
+        cut(self.good_mp4, src, 0.6)
+        report, _ = self.fix(src)
+        self.assertEqual(report["status"], "fixed")
+
+    def test_Doctor_mp4_without_moov_is_unfixable(self):
+        src = self.p("nomoov.mp4")
+        ff("-i", self.good, "-c", "copy", self.p("plain.mp4"))  # moov at the end
+        cut(self.p("plain.mp4"), src, 0.6)
+        report, out = self.fix(src)
+        self.assertEqual(report["status"], "unfixable")
+        self.assertIn("moov", report["plan"]["why_not"])
+        self.assertFalse(os.path.exists(out))
+
+    def test_Doctor_bad_timestamps_escalate_to_cfr_reencode(self):
+        src = self.p("ts_bad.ts")
+        ff("-i", self.good, "-c", "copy", "-bsf:v",
+           "setts=ts=if(between(N\\,100\\,150)\\,TS-6000\\,TS)", "-f", "mpegts", src)
+        report, out = self.fix(src)
+        self.assertIn("timestamps", self.kinds(report))
+        self.assertEqual(report["status"], "fixed", report["attempts"])
+        self.assertEqual(len(report["attempts"]), 2)
+
+    def test_Doctor_report_only_does_not_write(self):
+        src = self.p("corrupt2.mkv")
+        shutil.copy(self.good, src)
+        scribble(src, 20, seed=2)
+        report, out = self.fix(src, fix=False)
+        self.assertEqual(report["status"], "issues_found")
+        self.assertFalse(os.path.exists(out))
+
+    def test_Doctor_quick_check_reads_pieces(self):
+        long = self.p("long.mkv")
+        ff("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-f", "lavfi", "-i", "sine",
+           "-t", "200", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", long)
+        info, check, findings = doctor.examine(long, self.cfg(check="quick"))
+        self.assertEqual(check["mode"], "quick")
+        self.assertEqual(findings, [])
+        cut(long, self.p("long_cut.mkv"), 0.5)
+        info, check, findings = doctor.examine(self.p("long_cut.mkv"), self.cfg(check="quick"))
+        self.assertIn("truncated", {f["kind"] for f in findings})
+
+
+class TestClassify(unittest.TestCase):
+    def test_Classify_lines(self):
+        cases = {
+            "[h264 @ 0x55] error while decoding MB 12 19, bytestream -10": "corrupt",
+            "[matroska,webm @ 0x55] File ended prematurely": "truncated",
+            "[null @ 0x5] Application provided invalid, non monotonically increasing dts to muxer": "timestamps",
+            "[aac @ 0x5] Guessed Channel Layout for Input Stream #0.1 : stereo": None,
+            "Could not find codec parameters for stream 2 (Audio: none)": "broken_stream",
+        }
+        for line, want in cases.items():
+            self.assertEqual(doctor.classify(line), want, line)
+
+    def test_Classify_streams_and_repeats(self):
+        t = doctor.Tally({"h264": [0], "aac": [1, 2]})
+        t.feed("[vist#0:0/h264 @ 0x1] corrupt decoded frame")
+        t.feed("    Last message repeated 4 times")
+        t.feed("[aac @ 0x2] channel element 2.15 is not allocated")
+        counts = {(f["kind"], f["stream"]): f["count"] for f in t.as_list()}
+        self.assertEqual(counts[("corrupt", 0)], 5)
+        self.assertEqual(counts[("corrupt", 1)], 1)
+        self.assertEqual(counts[("corrupt", 2)], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""
+Media Doctor: find and fix broken media files with ffprobe and ffmpeg.
+
+It works in three steps:
+
+1. probe:  ffprobe reads the container and the streams.
+2. check:  ffmpeg decodes the file to nowhere (`-f null -`), the way a player
+           would, and every warning is sorted into a kind of problem
+           (corrupt data, bad timestamps, a truncated file, a broken stream).
+           "full" decodes all of it; "quick" decodes a few short pieces.
+3. fix:    from what was found it picks the gentlest repair that can work
+           (a remux, regenerated timestamps, dropping a broken stream,
+           re-encoding only the damaged streams), runs it to a temp file,
+           checks the result again, and keeps it only if it is better.
+
+Only the standard library is used, so it runs inside Unmanic's container and
+also on its own:
+
+    python3 doctor.py check movie.mkv
+    python3 doctor.py run movie.mkv --output fixed.mkv --report report.json
+
+Progress is printed as `progress: NN` lines, which the Unmanic plugin reads.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = "0.1.0"
+
+DEFAULTS = {
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "check": "full",              # full | quick
+    "quick_segments": 5,          # pieces decoded by a quick check
+    "quick_segment_seconds": 12,
+    "decode_threads": 0,          # 0 lets ffmpeg decide
+    "fix": True,                  # False reports only
+    "min_errors": 1,              # errors in a stream before it is re-encoded
+    "truncation_errors": 10,      # in a truncated file, this many errors are just the cut
+    "drop_broken_streams": True,
+    "reencode_damaged": True,
+    "video_encoder": "match",     # match | libx264 | libx265
+    "video_crf": 18,
+    "video_preset": "medium",
+    "audio_encoder": "match",     # match | aac | ac3 | flac
+    "output_container": "keep",   # keep | mkv (the plugin picks the out path)
+    "verify": True,
+    "min_duration_ratio": 0.97,   # a fix may not lose more than this
+}
+
+# --------------------------------------------------------------------------
+# Sorting ffmpeg's messages
+# --------------------------------------------------------------------------
+
+KIND_PATTERNS = [
+    ("truncated", re.compile(
+        r"ended prematurely|Truncating packet|partial file|moov atom not found|"
+        r"unexpected end|Unexpected EOF|stream ends prematurely|"
+        r"Packet mismatch|incomplete frame|Invalid data at end", re.I)),
+    ("timestamps", re.compile(
+        r"non[- ]?monoton|Timestamps are unset|pts has no value|"
+        r"Invalid timestamp|out of order|invalid dts|invalid pts|pts < dts|"
+        r"Past duration .* too large|Discontinuity|DTS \d+ [<>]", re.I)),
+    ("broken_stream", re.compile(
+        r"Could not find codec parameters|unspecified pixel format|"
+        r"unknown codec|no decoder|Decoder \(codec .*\) not found|"
+        r"unsupported codec|Failed to open codec", re.I)),
+    ("corrupt", re.compile(
+        r"error while decoding|corrupt|Invalid data found|concealing|"
+        r"Error submitting packet|decode_slice|missing picture|no frame|"
+        r"channel element|Reserved bit|Prediction is not allowed|"
+        r"Number of bands|invalid band|Error decoding|illegal|overread|"
+        r"damaged|non-existing PPS|non-existing SPS|mmco|sps_id|pps_id|"
+        r"Invalid NAL|ac-tex|marker does not match|Header missing|"
+        r"Error parsing|invalid (?:frame|block|sample|header|band|value)|"
+        r"left block unavailable|top block unavailable|"
+        r"out of range intra|Frame num gap|CRC mismatch|checksum|"
+        r"exponent|Error while processing|Too many bits|"
+        r"Could not get frame|cabac decode", re.I)),
+]
+
+# Lines that look alarming but say nothing about the file being damaged.
+IGNORE = re.compile(
+    r"Guessed Channel Layout|Estimating duration from bitrate|"
+    r"deprecated pixel format|No accelerated colorspace|"
+    r"Stream #\d+:\d+ \(.*\) -> |Press \[q\]|Output #0|"
+    r"Multiple frames in a packet|Application provided duration|"
+    r"Starting second pass|frame size not set|Could not update timestamps for skipped samples|"
+    r"Could not update timestamps for discarded samples|"
+    r"SEI type|unknown SEI|User data unregistered|"
+    r"Last message repeated", re.I)
+
+STREAM_PREFIX = re.compile(r"^\[(?:v|a|s|d|t)?ist#\d+:(\d+)(?:/[\w-]+)? @")
+STREAM_MSG = re.compile(r"(?:stream|Stream) #?\d+:(\d+)")
+CODEC_PREFIX = re.compile(r"^\[([\w.,-]+) @ 0x[0-9a-f]+\]")
+REPEAT = re.compile(r"Last message repeated (\d+) times")
+
+SERIOUS = ("corrupt", "truncated", "timestamps", "broken_stream")
+
+
+class Log:
+    """Messages for people (stderr when run by hand, the worker log in Unmanic)."""
+
+    quiet = False
+    bare_progress = False   # Unmanic's progress parser wants bare numbers
+
+    @classmethod
+    def say(cls, *parts):
+        if not cls.quiet:
+            print("[media-doctor]", *parts, flush=True)
+
+
+def classify(line):
+    if IGNORE.search(line):
+        return None
+    for kind, pattern in KIND_PATTERNS:
+        if pattern.search(line):
+            return kind
+    return None
+
+
+def stream_of(line, codec_streams):
+    """Which input stream a message is about, if we can tell."""
+    m = STREAM_PREFIX.match(line)
+    if m:
+        return int(m.group(1))
+    m = STREAM_MSG.search(line)
+    if m and "#" in line:
+        return int(m.group(1))
+    m = CODEC_PREFIX.match(line)
+    if m:
+        name = m.group(1)
+        hits = codec_streams.get(name)
+        if hits and len(hits) == 1:
+            return hits[0]
+        if hits:
+            return tuple(hits)  # shared codec: every stream of it
+    return None
+
+
+class Tally:
+    """Counts problems by kind and stream, keeping a few sample lines."""
+
+    def __init__(self, codec_streams, max_samples=30):
+        self.codec_streams = codec_streams
+        self.counts = {}      # (kind, stream or None) -> count
+        self.samples = []
+        self.max_samples = max_samples
+        self.last_key = None
+        self.lines = 0
+
+    def feed(self, line):
+        line = line.rstrip()
+        if not line:
+            return
+        self.lines += 1
+        rep = REPEAT.search(line)
+        if rep and self.last_key:
+            for key in self.last_key:
+                self.counts[key] = self.counts.get(key, 0) + int(rep.group(1))
+            return
+        kind = classify(line)
+        if not kind:
+            self.last_key = None
+            return
+        where = stream_of(line, self.codec_streams)
+        keys = [(kind, s) for s in where] if isinstance(where, tuple) else [(kind, where)]
+        for key in keys:
+            self.counts[key] = self.counts.get(key, 0) + 1
+        self.last_key = keys
+        if len(self.samples) < self.max_samples:
+            self.samples.append(line[:300])
+
+    def total(self, kinds=SERIOUS):
+        return sum(n for (k, _), n in self.counts.items() if k in kinds)
+
+    def as_list(self):
+        return [{"kind": k, "stream": s, "count": n}
+                for (k, s), n in sorted(self.counts.items(), key=lambda kv: (kv[0][0], -1 if kv[0][1] is None else kv[0][1]))]
+
+
+# --------------------------------------------------------------------------
+# Running ffmpeg with progress
+# --------------------------------------------------------------------------
+
+_children = []
+
+
+def _stop_children(signum, _frame):
+    for p in list(_children):
+        try:
+            p.kill()
+        except OSError:
+            pass
+    sys.exit(128 + signum)
+
+
+def run_ffmpeg(cmd, duration, on_line, on_progress=None):
+    """Run ffmpeg with `-progress pipe:1`; stderr lines go to on_line.
+
+    Returns (returncode, seconds decoded)."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, universal_newlines=True,
+                            errors="replace")
+    _children.append(proc)
+
+    def read_err():
+        for line in proc.stderr:
+            on_line(line)
+
+    t = threading.Thread(target=read_err, daemon=True)
+    t.start()
+    reached = 0.0
+    for line in proc.stdout:
+        key, _, value = line.strip().partition("=")
+        if key in ("out_time_us", "out_time_ms") and value.strip().lstrip("-").isdigit():
+            reached = max(reached, int(value) / 1_000_000)
+            if on_progress and duration:
+                on_progress(min(reached / duration, 1.0))
+    proc.wait()
+    t.join(timeout=5)
+    proc.stdout.close()
+    proc.stderr.close()
+    _children.remove(proc)
+    return proc.returncode, reached
+
+
+# --------------------------------------------------------------------------
+# Probe
+# --------------------------------------------------------------------------
+
+def probe(path, cfg):
+    cmd = [cfg["ffprobe"], "-hide_banner", "-v", "warning", "-print_format", "json",
+           "-show_format", "-show_streams", path]
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                           universal_newlines=True, errors="replace", timeout=300)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "ffprobe took more than 5 minutes", "streams": [], "format": {}, "warnings": []}
+    warnings = [l for l in p.stderr.splitlines() if l.strip()]
+    try:
+        data = json.loads(p.stdout or "{}")
+    except ValueError:
+        data = {}
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    ok = p.returncode == 0 and bool(streams)
+    error = None
+    if not ok:
+        error = (warnings[-1] if warnings else "ffprobe could not read the file")
+    return {"ok": ok, "error": error, "streams": streams, "format": fmt, "warnings": warnings}
+
+
+def fnum(value):
+    try:
+        v = float(value)
+        return v if v == v and v >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def media_duration(info):
+    d = fnum(info["format"].get("duration"))
+    if d:
+        return d
+    best = 0.0
+    for s in info["streams"]:
+        best = max(best, fnum(s.get("duration")) or 0.0)
+        tags = s.get("tags") or {}
+        for k, v in tags.items():
+            if k.upper().startswith("DURATION"):
+                m = re.match(r"(\d+):(\d+):([\d.]+)", v or "")
+                if m:
+                    best = max(best, int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)))
+    return best or None
+
+
+def is_av(s):
+    if s.get("codec_type") == "video":
+        return not (s.get("disposition") or {}).get("attached_pic")
+    return s.get("codec_type") == "audio"
+
+
+def probe_findings(info):
+    """Problems ffprobe alone can see."""
+    out = []
+    if not info["ok"]:
+        out.append({"kind": "unreadable", "stream": None, "count": 1, "detail": info["error"]})
+        return out
+    streams = info["streams"]
+    if not any(is_av(s) for s in streams):
+        out.append({"kind": "broken_stream", "stream": None, "count": 1,
+                    "detail": "no audio or video stream"})
+    for s in streams:
+        i, t, codec = s.get("index"), s.get("codec_type"), s.get("codec_name")
+        why = None
+        if t in ("video", "audio") and (not codec or codec == "none"):
+            why = "stream has no codec"
+        elif t == "video" and not (s.get("disposition") or {}).get("attached_pic") and (
+                not s.get("width") or not s.get("height")):
+            why = "video stream has no size"
+        elif t == "audio" and (not s.get("channels") or not fnum(s.get("sample_rate"))):
+            why = "audio stream has no channels or sample rate"
+        if why:
+            out.append({"kind": "broken_stream", "stream": i, "count": 1, "detail": why})
+    if media_duration(info) is None:
+        out.append({"kind": "index", "stream": None, "count": 1,
+                    "detail": "the container does not say how long it is"})
+    for w in info["warnings"]:
+        kind = classify(w)
+        if kind:
+            out.append({"kind": kind, "stream": None, "count": 1, "detail": w[:300]})
+    return out
+
+
+def codec_map(info):
+    m = {}
+    for s in info["streams"]:
+        name = s.get("codec_name")
+        if name:
+            m.setdefault(name, []).append(s.get("index"))
+    # demuxer names (e.g. "matroska,webm") stay container-level (None)
+    return m
+
+
+# --------------------------------------------------------------------------
+# Decode check ("almost watching")
+# --------------------------------------------------------------------------
+
+def decode_check(path, info, cfg, progress=None):
+    """Decode audio and video to nowhere and sort every complaint."""
+    duration = media_duration(info) or 0.0
+    tally = Tally(codec_map(info))
+    base = [cfg["ffmpeg"], "-nostdin", "-hide_banner", "-nostats", "-v", "warning",
+            "-progress", "pipe:1"]
+    threads = ["-threads", str(cfg["decode_threads"])] if cfg["decode_threads"] else []
+    maps = ["-map", "0:v?", "-map", "0:a?", "-sn", "-dn"]
+    started = time.time()
+    mode = cfg["check"]
+    reached_total = 0.0
+    tail_short = False
+    rcs = []
+
+    if mode == "quick" and duration and duration > cfg["quick_segments"] * cfg["quick_segment_seconds"] * 2:
+        n = max(2, int(cfg["quick_segments"]))
+        seg = float(cfg["quick_segment_seconds"])
+        points = [0.0] + [duration * k / (n - 1) for k in range(1, n - 1)] + [max(0.0, duration - seg)]
+        for k, start in enumerate(points):
+            cmd = base + threads + ["-ss", "%.3f" % start, "-i", path, "-t", "%.3f" % seg] + maps + ["-f", "null", "-"]
+
+            def piece(f, k=k):
+                if progress:
+                    progress((k + f) / len(points))
+            rc, reached = run_ffmpeg(cmd, seg, tally.feed, piece)
+            rcs.append(rc)
+            reached_total += reached
+            if k == len(points) - 1 and reached < min(seg, duration - start) * 0.5:
+                tail_short = True
+        decoded = None  # a quick check does not know the real length
+    else:
+        mode = "full"
+        cmd = base + threads + ["-i", path] + maps + ["-f", "null", "-"]
+        rc, reached = run_ffmpeg(cmd, duration, tally.feed, progress)
+        rcs.append(rc)
+        decoded = reached
+
+    findings = tally.as_list()
+    if decoded is not None and duration and decoded < duration * 0.98 and duration - decoded > 2:
+        findings.append({"kind": "truncated", "stream": None, "count": 1,
+                         "detail": "decoding stopped at %.1fs of %.1fs" % (decoded, duration)})
+    if tail_short:
+        findings.append({"kind": "truncated", "stream": None, "count": 1,
+                         "detail": "the last %.0fs could not be decoded" % cfg["quick_segment_seconds"]})
+    if any(rc not in (0, None) for rc in rcs) and not findings:
+        findings.append({"kind": "corrupt", "stream": None, "count": 1,
+                         "detail": "ffmpeg stopped with an error while decoding"})
+    return {
+        "mode": mode,
+        "seconds": round(time.time() - started, 1),
+        "duration": duration,
+        "decoded": decoded,
+        "findings": findings,
+        "serious": sum(f["count"] for f in findings if f["kind"] in SERIOUS),
+        "samples": tally.samples,
+    }
+
+
+# --------------------------------------------------------------------------
+# Planning a fix
+# --------------------------------------------------------------------------
+
+VIDEO_MATCH = {"h264": "libx264", "hevc": "libx265", "mpeg4": "libx264", "mpeg2video": "libx264",
+               "vc1": "libx264", "msmpeg4v3": "libx264", "av1": "libx265", "vp9": "libx265"}
+AUDIO_MATCH = {"aac": "aac", "ac3": "ac3", "eac3": "eac3", "mp3": "libmp3lame", "mp2": "libmp3lame",
+               "opus": "libopus", "vorbis": "libvorbis", "flac": "flac", "dts": "ac3",
+               "truehd": "flac", "pcm_s16le": "pcm_s16le", "pcm_s24le": "pcm_s24le", "alac": "alac"}
+TEN_BIT = re.compile(r"10le|10be|p010")
+
+
+def encoders(cfg):
+    try:
+        p = subprocess.run([cfg["ffmpeg"], "-hide_banner", "-encoders"], capture_output=True,
+                           universal_newlines=True, errors="replace", timeout=60)
+        return set(re.findall(r"^\s*[VAS][\w.]{5}\s+(\S+)", p.stdout, re.M))
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+
+def stream_counts(findings):
+    per = {}
+    for f in findings:
+        if f["kind"] in ("corrupt", "broken_stream") and isinstance(f.get("stream"), int):
+            per.setdefault(f["stream"], {}).setdefault(f["kind"], 0)
+            per[f["stream"]][f["kind"]] += f["count"]
+    return per
+
+
+def video_codec_args(s, out_idx, cfg, have):
+    enc = cfg["video_encoder"]
+    if enc == "match":
+        enc = VIDEO_MATCH.get(s.get("codec_name"), "libx264")
+    if have and enc not in have:
+        enc = "libx264" if "libx264" in have else "mpeg4"
+    args = ["-c:%d" % out_idx, enc]
+    if enc in ("libx264", "libx265"):
+        args += ["-crf:%d" % out_idx, str(cfg["video_crf"]), "-preset:%d" % out_idx, cfg["video_preset"]]
+    pix = s.get("pix_fmt") or ""
+    if TEN_BIT.search(pix) and enc == "libx265":
+        args += ["-pix_fmt:%d" % out_idx, "yuv420p10le"]
+    elif enc in ("libx264", "libx265", "mpeg4"):
+        args += ["-pix_fmt:%d" % out_idx, "yuv420p"]
+    return args, enc
+
+
+def audio_codec_args(s, out_idx, cfg, have):
+    enc = cfg["audio_encoder"]
+    if enc == "match":
+        enc = AUDIO_MATCH.get(s.get("codec_name"), "aac")
+    if have and enc not in have:
+        enc = "aac"
+    args = ["-c:%d" % out_idx, enc]
+    ch = int(s.get("channels") or 2)
+    if enc in ("aac", "ac3", "eac3", "libmp3lame", "libopus", "libvorbis"):
+        src = int(fnum(s.get("bit_rate")) or 0)
+        rate = src or 96000 * ch
+        cap = {"ac3": 640000, "libmp3lame": 320000}.get(enc, 1536000)
+        rate = max(64000, min(rate, cap))
+        args += ["-b:%d" % out_idx, str(rate)]
+    if enc == "libmp3lame" and ch > 2:
+        args += ["-ac:%d" % out_idx, "2"]
+    return args, enc
+
+
+def plan_fix(path, out_path, info, check, cfg, escalate=False):
+    """Pick the gentlest repair. Returns (plan dict, ffmpeg command or None).
+
+    escalate=True is the second try, after a gentle fix did not help: every
+    damaged audio or video stream is re-encoded, and bad timestamps re-encode
+    the video at a constant frame rate (a copy keeps the broken timestamps)."""
+    findings = probe_findings(info) + check["findings"]
+    kinds = {f["kind"] for f in findings}
+    plan = {"actions": [], "drop": [], "reencode": [], "why_not": None}
+    if not (kinds & {"corrupt", "truncated", "timestamps", "broken_stream", "index", "unreadable"}):
+        plan["why_not"] = "nothing to fix"
+        return plan, None
+
+    if "unreadable" in kinds:
+        said = " ".join(info.get("warnings") or []) + " " + (info.get("error") or "")
+        if re.search(r"moov atom not found", said, re.I):
+            plan["why_not"] = ("this MP4/MOV lost its index (moov atom); ffmpeg cannot rebuild that. "
+                               "untrunc with a good file from the same camera or encoder can")
+            return plan, None
+        plan["actions"].append("salvage remux, skipping damaged data")
+        cmd = [cfg["ffmpeg"], "-nostdin", "-hide_banner", "-nostats", "-v", "warning", "-progress", "pipe:1", "-y",
+               "-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt+igndts",
+               "-analyzeduration", "100M", "-probesize", "100M",
+               "-i", path, "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy",
+               "-max_muxing_queue_size", "9999", out_path]
+        return plan, cmd
+
+    streams = info["streams"]
+    per = stream_counts(findings)
+    drop = []
+    if cfg["drop_broken_streams"]:
+        for idx, c in per.items():
+            if c.get("broken_stream"):
+                drop.append(idx)
+        # data streams (e.g. tmcd) often break remuxing and nobody plays them
+        drop += [s["index"] for s in streams if s.get("codec_type") == "data" and s["index"] not in drop]
+        # never drop the last video or the last audio stream
+        for t in ("video", "audio"):
+            have = [s["index"] for s in streams if s.get("codec_type") == t and is_av(s)]
+            if have and all(i in drop for i in have):
+                keep = have[0]
+                drop.remove(keep)
+    drop = sorted(set(drop))
+
+    keep = [s for s in streams if s["index"] not in drop]
+    out_index = {s["index"]: n for n, s in enumerate(keep)}
+
+    reencode = []
+    if cfg["reencode_damaged"]:
+        for idx, c in per.items():
+            if idx in drop:
+                continue
+            s = next((x for x in streams if x.get("index") == idx), None)
+            need = int(cfg["min_errors"])
+            if "truncated" in kinds:
+                # the frame that was cut in half always shows up as corrupt
+                need = max(need, int(cfg["truncation_errors"]) + 1)
+            if escalate:
+                need = 1
+            if s and is_av(s) and c.get("corrupt", 0) >= need:
+                reencode.append(idx)
+    if escalate and "timestamps" in kinds:
+        reencode += [s["index"] for s in streams if s.get("codec_type") == "video" and is_av(s)
+                     and s["index"] not in drop and s["index"] not in reencode]
+        # a container-level complaint we could not tie to a stream: no re-encode,
+        # the remux below already rewrites the container.
+
+    have = encoders(cfg) if reencode else set()
+    codec_args = []
+    for idx in sorted(reencode):
+        s = next(x for x in streams if x.get("index") == idx)
+        if s.get("codec_type") == "video":
+            a, enc = video_codec_args(s, out_index[idx], cfg, have)
+            if escalate and "timestamps" in kinds:
+                a += ["-fps_mode:%d" % out_index[idx], "cfr"]
+        else:
+            a, enc = audio_codec_args(s, out_index[idx], cfg, have)
+        codec_args += a
+        plan["actions"].append("re-encode stream %d (%s) with %s" % (idx, s.get("codec_name"), enc))
+
+    fflags = "+genpts+discardcorrupt" if "timestamps" in kinds or "truncated" in kinds or "index" in kinds else "+discardcorrupt"
+    if "timestamps" in kinds:
+        fflags += "+igndts"
+        plan["actions"].append("regenerate timestamps" + (" (constant frame rate)" if escalate else ""))
+    if drop:
+        plan["actions"].append("drop broken or data streams %s" % ", ".join(map(str, drop)))
+    if not reencode:
+        plan["actions"].append("remux (copy every kept stream into a fresh container)")
+    if "truncated" in kinds:
+        plan["actions"].append("rewrite the index of a truncated file (the missing end stays missing)")
+
+    cmd = [cfg["ffmpeg"], "-nostdin", "-hide_banner", "-nostats", "-v", "warning", "-progress", "pipe:1", "-y",
+           "-err_detect", "ignore_err", "-fflags", fflags, "-i", path, "-map", "0"]
+    for idx in drop:
+        cmd += ["-map", "-0:%d" % idx]
+    cmd += ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy"] + codec_args
+    cmd += ["-avoid_negative_ts", "make_zero", "-max_muxing_queue_size", "9999"]
+    if out_path.lower().endswith((".mp4", ".m4v", ".mov")):
+        cmd += ["-movflags", "+faststart"]
+    cmd += [out_path]
+    plan["drop"] = drop
+    plan["reencode"] = sorted(reencode)
+    return plan, cmd
+
+
+# --------------------------------------------------------------------------
+# The whole run
+# --------------------------------------------------------------------------
+
+def brief(info):
+    return {
+        "container": info["format"].get("format_name"),
+        "duration": media_duration(info),
+        "size": int(info["format"].get("size") or 0) or None,
+        "streams": [{"index": s.get("index"), "type": s.get("codec_type"), "codec": s.get("codec_name"),
+                     "lang": (s.get("tags") or {}).get("language")} for s in info["streams"]],
+    }
+
+
+def make_progress(lo, hi):
+    def cb(f):
+        if Log.quiet:
+            return
+        print(("%.1f" if Log.bare_progress else "progress: %.1f") % (100 * (lo + (hi - lo) * max(0.0, min(f, 1.0)))), flush=True)
+    return cb
+
+
+def examine(path, cfg, progress=None):
+    info = probe(path, cfg)
+    check = decode_check(path, info, cfg, progress) if info["ok"] else {
+        "mode": cfg["check"], "seconds": 0, "duration": None, "decoded": None,
+        "findings": [], "serious": 0, "samples": []}
+    findings = probe_findings(info) + check["findings"]
+    return info, check, findings
+
+
+def run(path, out_path, cfg, report_path=None):
+    Log.say("checking", path, "(%s decode)" % cfg["check"])
+    st = os.stat(path)
+    report = {"tool": "media-doctor", "version": VERSION, "path": path, "size": st.st_size,
+              "mtime": int(st.st_mtime), "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "status": "clean"}
+    info, check, findings = examine(path, cfg, make_progress(0.0, 0.45 if cfg["fix"] else 1.0))
+    report.update({"probe": brief(info), "check": {k: check[k] for k in ("mode", "seconds", "decoded")},
+                   "findings": findings, "samples": check["samples"]})
+    for f in findings:
+        Log.say("found", f["kind"], "in stream %s" % f["stream"] if f["stream"] is not None else "in container",
+                "x%d" % f["count"], f.get("detail") or "")
+    serious = [f for f in findings if f["kind"] in SERIOUS + ("index", "unreadable")]
+    if not serious:
+        Log.say("clean: no problems found")
+        return finish(report, report_path)
+
+    if not cfg["fix"]:
+        report["status"] = "issues_found"
+        Log.say("report only: not changing the file")
+        return finish(report, report_path)
+
+    root, ext = os.path.splitext(out_path)
+    before = sum(f["count"] for f in findings if f["kind"] in SERIOUS)
+    report["attempts"] = []
+    best = None   # (problems left, tmp path)
+    tries = [False, True] if cfg["reencode_damaged"] else [False]
+    last_cmd = None
+    for n, escalate in enumerate(tries):
+        plan, cmd = plan_fix(path, out_path, info, check, cfg, escalate=escalate)
+        if not cmd:
+            if n == 0:
+                report["plan"] = plan
+                report["status"] = "unfixable"
+                Log.say("cannot fix:", plan["why_not"])
+                return finish(report, report_path)
+            break
+        if last_cmd and cmd[:-1] == last_cmd[:-1]:
+            break   # the stronger try would be the same command
+        last_cmd = cmd
+        tmp = "%s.media-doctor-%d%s" % (root, n + 1, ext)
+        cmd[-1] = tmp
+        Log.say("fix %d:" % (n + 1), "; ".join(plan["actions"]))
+        attempt = {"plan": plan, "command": cmd}
+        report["attempts"].append(attempt)
+        ok, left, why = try_fix(cmd, tmp, info, check, cfg, before, attempt)
+        if not ok:
+            Log.say("fix %d not kept:" % (n + 1), why)
+            _rm(tmp)
+            continue
+        if best is None or left < best[0]:
+            if best:
+                _rm(best[1])
+            best = (left, tmp)
+        else:
+            _rm(tmp)
+        if left == 0:
+            break
+        Log.say("fix %d left %d problems, trying harder" % (n + 1, left))
+
+    if not best:
+        report["status"] = "fix_failed"
+        report["why_rejected"] = report["attempts"][-1].get("why_rejected") if report["attempts"] else None
+        Log.say("kept the original file")
+        return finish(report, report_path)
+    report["status"] = "fixed" if best[0] == 0 else "improved"
+    os.replace(best[1], out_path)
+    Log.say(report["status"] + ":", out_path)
+    return finish(report, report_path)
+
+
+def try_fix(cmd, tmp, info, check, cfg, before, attempt):
+    """Run one fix and check its result. Returns (kept, problems left, why not)."""
+    err_lines = []
+
+    def keep_line(line):
+        if len(err_lines) < 40 and line.strip():
+            err_lines.append(line.rstrip()[:300])
+    duration = media_duration(info) or check.get("decoded") or 0
+    rc, _ = run_ffmpeg(cmd, duration, keep_line, make_progress(0.45, 0.75))
+    if rc != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        attempt["errors"] = err_lines
+        attempt["why_rejected"] = "ffmpeg failed (exit %s): %s" % (rc, err_lines[-1] if err_lines else "")
+        return False, None, attempt["why_rejected"]
+    if not cfg["verify"]:
+        return True, 0, None
+    Log.say("checking the fixed file")
+    vinfo, vcheck, vfindings = examine(tmp, cfg, make_progress(0.75, 1.0))
+    after = sum(f["count"] for f in vfindings if f["kind"] in SERIOUS)
+    # A fix that loses a lot of length cut out content: refuse it.
+    ref = check.get("decoded") or media_duration(info) or 0
+    got = vcheck.get("decoded") or media_duration(vinfo) or 0
+    attempt["verify"] = {"errors_before": before, "errors_after": after,
+                         "duration_before": ref, "duration_after": got, "findings": vfindings}
+    bad = None
+    if not vinfo["ok"]:
+        bad = "the fixed file cannot be read"
+    elif ref and got < ref * float(cfg["min_duration_ratio"]) and ref - got > 2:
+        bad = "the fixed file is shorter (%.1fs, was %.1fs)" % (got, ref)
+    elif not any(is_av(s) for s in vinfo["streams"]):
+        bad = "the fixed file has no audio or video"
+    elif after > 0 and after >= before:
+        bad = "the fixed file is no better (%d problems, was %d)" % (after, before)
+    if bad:
+        attempt["why_rejected"] = bad
+        return False, after, bad
+    return True, after, None
+
+
+
+def _rm(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
+def finish(report, report_path):
+    if report_path:
+        d = os.path.dirname(report_path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = report_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(report, f, indent=1)
+        os.replace(tmp, report_path)
+    return report
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+def load_cfg(args):
+    cfg = dict(DEFAULTS)
+    if getattr(args, "settings", None):
+        cfg.update(json.loads(args.settings))
+    for key in ("ffmpeg", "ffprobe", "check"):
+        v = getattr(args, key, None)
+        if v:
+            cfg[key] = v
+    if getattr(args, "report_only", False):
+        cfg["fix"] = False
+    return cfg
+
+
+def main(argv=None):
+    signal.signal(signal.SIGTERM, _stop_children)
+    ap = argparse.ArgumentParser(description="Find and fix broken media files.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("check", "run"):
+        p = sub.add_parser(name)
+        p.add_argument("input")
+        p.add_argument("--check", choices=["full", "quick"])
+        p.add_argument("--ffmpeg")
+        p.add_argument("--ffprobe")
+        p.add_argument("--settings", help="JSON object of settings (see DEFAULTS)")
+        p.add_argument("--report", help="write the JSON report here")
+        if name == "run":
+            p.add_argument("--output", required=True, help="where a fixed file goes (only written if fixed)")
+            p.add_argument("--report-only", action="store_true")
+            p.add_argument("--bare-progress", action="store_true",
+                           help="print progress as bare numbers (what Unmanic reads)")
+            p.add_argument("--fail-unfixable", action="store_true",
+                           help="exit 3 when the file is damaged and could not be fixed")
+    args = ap.parse_args(argv)
+    cfg = load_cfg(args)
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(cfg[tool]):
+            print("media-doctor: cannot find %s (set it in the settings)" % cfg[tool], file=sys.stderr)
+            return 2
+    if not os.path.isfile(args.input):
+        print("media-doctor: no such file: %s" % args.input, file=sys.stderr)
+        return 2
+    if args.cmd == "check":
+        info, check, findings = examine(args.input, cfg)
+        report = {"path": args.input, "probe": brief(info), "check": check, "findings": findings}
+        finish(report, args.report)
+        print(json.dumps(report, indent=1))
+        return 1 if any(f["kind"] in SERIOUS + ("index", "unreadable") for f in findings) else 0
+    Log.bare_progress = args.bare_progress
+    report = run(args.input, args.output, cfg, args.report)
+    if args.fail_unfixable and report["status"] in ("unfixable", "fix_failed"):
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
