@@ -43,7 +43,8 @@ class Scanner:
         self.unmanic = unmanic
         self.gate = gate          # callable -> True when the governor allows work
         self.exts = {e.strip().lower().lstrip(".") for e in self.p["extensions"].split(",") if e.strip()}
-        self.cfg = dict(doctor.DEFAULTS, check="quick", fix=False)
+        self.cfg = dict(doctor.DEFAULTS, check="quick", fix=False,
+                        decode_threads=int(self.p.get("decode_threads", 4)))  # keep each check light
         self.progress = {"pass_started": None, "seen": 0, "checked": 0, "skipped_busy": 0, "current": []}
         self.stop = False
 

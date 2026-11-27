@@ -25,7 +25,8 @@ enabled = true
 roots = ["/library/anime-show", "/library/anime-movie", "/library/cartoon-show",
          "/library/cartoon-movie", "/library/show", "/library/movie"]
 exclude = ["_original", "_broken"]
-threads = 2
+threads = 2                    # files checked at once
+decode_threads = 4             # ffmpeg threads per check
 recheck_days = 90
 deep_checks_per_day = 20       # healthy files sent for a full Media Doctor decode each day
 

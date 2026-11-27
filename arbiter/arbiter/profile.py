@@ -28,6 +28,7 @@ DEFAULTS = {
         "exclude": ["_original", "_broken"],
         "extensions": "mkv,mp4,m4v,avi,mov,ts,m2ts,mts,wmv,webm,mpg,mpeg,flv,divx,ogm",
         "threads": 2,
+        "decode_threads": 4,
         "recheck_days": 90,
         "deep_checks_per_day": 20,
         "start_delay_seconds": 30,
