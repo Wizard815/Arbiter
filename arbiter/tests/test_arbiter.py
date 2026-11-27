@@ -94,6 +94,42 @@ class TestAudit(unittest.TestCase):
         vox2 = dict(vox, path="/media/Cartoon-Show/The Legend of Vox Machina")
         self.assertEqual(classify(vox2, self.TAGS, {}, self.CT, auto)[0], "anime")
 
+    def test_Move_drops_folder_tags_sets_type_and_refuses_existing_folder(self):
+        import tempfile
+        from arbiter.audit import Auditor
+
+        class FakeArr:
+            def __init__(self):
+                self.calls = []
+
+            def put(self, path, body):
+                self.calls.append((path, body))
+
+        class NoState:
+            def event(self, *a):
+                pass
+
+        tmp = tempfile.mkdtemp()
+        aud = Auditor({"audit": {"local_roots": {"/media/Cartoon-Show": tmp}}}, NoState(), {})
+        auto = [(1, "/media/Anime-Show/")]
+        vox = {"id": 9, "title": "The Legend of Vox Machina", "tags": [1, 5],
+               "path": "/media/Anime-Show/The Legend of Vox Machina"}
+        arr = FakeArr()
+        aud.move("sonarr", arr, vox, "cartoon", "/media/Cartoon-Show", auto, {"cartoon": "cartoon"}, {"cartoon": 4})
+        self.assertEqual(arr.calls[0][1], {"seriesIds": [9], "rootFolderPath": "/media/Cartoon-Show", "moveFiles": True})
+        self.assertIn(("/series/editor", {"seriesIds": [9], "tags": [1], "applyTags": "remove"}), arr.calls)
+        self.assertIn(("/series/editor", {"seriesIds": [9], "seriesType": "standard"}), arr.calls)
+        self.assertIn(("/series/editor", {"seriesIds": [9], "tags": [4], "applyTags": "add"}), arr.calls)
+        os.mkdir(os.path.join(tmp, "The Legend of Vox Machina"))
+        arr2 = FakeArr()
+        with self.assertRaises(RuntimeError):
+            aud.move("sonarr", arr2, vox, "cartoon", "/media/Cartoon-Show", auto, {}, {})
+        self.assertEqual(arr2.calls, [])
+
+    def test_Ignore_override(self):
+        self.assertEqual(classify({"title": "Warriors of the Wind"}, {}, {"Warriors of the Wind": "ignore"}, {})[0],
+                         "ignore")
+
     def test_Roots_and_runtimes(self):
         roots = {"anime": "/media/Anime-Show", "cartoon": "/media/Cartoon-Show", "live": "/media/Show"}
         self.assertEqual(root_of("/media/Show/Lost", roots), "live")

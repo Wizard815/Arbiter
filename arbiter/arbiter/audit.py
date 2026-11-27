@@ -114,6 +114,8 @@ class Auditor:
         n = 0
         for it in items:
             cls, why = classify(it, tags, self.a["overrides"], class_tags, auto)
+            if cls == "ignore":
+                continue
             path = it.get("path") or ""
             where = root_of(path, roots)
             key = "place:%s:%s" % (app, it["id"])
@@ -131,20 +133,48 @@ class Auditor:
                 data = {"app": app, "id": it["id"], "path": path, "class": cls, "want": want}
                 if self.a["action"] == "fix" and len(moves) < self.a["max_moves_per_run"]:
                     try:
-                        ids = "seriesIds" if app == "sonarr" else "movieIds"
-                        editor = "/series/editor" if app == "sonarr" else "/movie/editor"
-                        arr.put(editor, {ids: [it["id"]], "rootFolderPath": want, "moveFiles": True})
-                        tag = (class_tags.get(cls) or "").lower()
-                        if tag in label_to_id:
-                            arr.put(editor, {ids: [it["id"]], "tags": [label_to_id[tag]], "applyTags": "add"})
+                        self.move(app, arr, it, cls, want, auto, class_tags, label_to_id)
                         moves.append(it["title"])
                         self.state.event("move", "%s: moved %s to %s" % (app, it["title"], want))
                         detail = "moving to %s (%s)" % (want, why)
                     except Exception as e:
-                        detail += "; move failed: %s" % e
+                        detail += "; not moved: %s" % e
                 self._f(seen, key, "audit", "misplaced", "warning", it["title"], detail, data)
                 n += 1
         return n
+
+    def move(self, app, arr, it, cls, want, auto, class_tags, label_to_id):
+        """Have Sonarr/Radarr move a title (and its files) to the `want` root.
+
+        Safe by construction:
+          - never into a folder that already exists (two releases would merge)
+          - tags that the app's auto-tagging added for the OLD folder are
+            removed, or the next audit would read them as hand-made and move
+            the title back
+          - Sonarr's series type follows the class (anime numbering only for
+            anime)
+        """
+        path = it.get("path") or ""
+        name = path.rstrip("/").rsplit("/", 1)[-1]
+        local = (self.a.get("local_roots") or {}).get(want)
+        if local:
+            import os
+            if os.path.exists(os.path.join(local, name)):
+                raise RuntimeError("%s/%s already exists" % (want, name))
+        ids = "seriesIds" if app == "sonarr" else "movieIds"
+        editor = "/series/editor" if app == "sonarr" else "/movie/editor"
+        arr.put(editor, {ids: [it["id"]], "rootFolderPath": want, "moveFiles": True})
+        new_path = want.rstrip("/") + "/" + name
+        stale = [t for t in it.get("tags", [])
+                 if any(t == at and path.startswith(r) for at, r in auto)
+                 and not any(t == at and new_path.startswith(r) for at, r in auto)]
+        if stale:
+            arr.put(editor, {ids: [it["id"]], "tags": stale, "applyTags": "remove"})
+        if app == "sonarr":
+            arr.put(editor, {ids: [it["id"]], "seriesType": "anime" if cls == "anime" else "standard"})
+        tag = (class_tags.get(cls) or "").lower()
+        if tag in label_to_id:
+            arr.put(editor, {ids: [it["id"]], "tags": [label_to_id[tag]], "applyTags": "add"})
 
     def runtimes(self, app, seen):
         arr = self.apps.get(app)

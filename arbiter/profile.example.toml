@@ -55,8 +55,16 @@ cartoon = "cartoon"
 [audit.tags.radarr]
 cartoon = "cartoon"
 
-[audit.overrides]              # "Title" or "Title (Year)" = "anime" | "cartoon" | "live"
+[audit.overrides]              # "Title" or "Title (Year)" = "anime" | "cartoon" | "live" | "ignore"
 # "RWBY" = "anime"
+
+[audit.local_roots]            # where Arbiter sees each app root (used to never move into an existing folder)
+"/media/Anime-Show" = "/library/anime-show"
+"/media/Cartoon-Show" = "/library/cartoon-show"
+"/media/Show" = "/library/show"
+"/media/Anime-Movie" = "/library/anime-movie"
+"/media/Cartoon-Movie" = "/library/cartoon-movie"
+"/media/Movie" = "/library/movie"
 
 [apps.sonarr]
 url = "http://192.168.20.5:8200"
