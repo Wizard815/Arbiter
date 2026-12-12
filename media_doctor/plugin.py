@@ -48,6 +48,7 @@ class Settings(PluginSettings):
     settings = {
         "library_screen":      "quick",
         "worker_check":        "full",
+        "decode_hwaccel":      "cuda",
         "fix_mode":            "fix",
         "fail_unfixable":      True,
         "reencode_damaged":    True,
@@ -88,6 +89,18 @@ class Settings(PluginSettings):
                 "select_options": [
                     {"value": "full", "label": "Full decode"},
                     {"value": "quick", "label": "Quick (sample decode)"},
+                ],
+            },
+            "decode_hwaccel": {
+                "label":          "Decode on",
+                "description":    "NVIDIA GPU (NVDEC) is faster and leaves the CPU free; files the GPU cannot "
+                                  "decode (AV1, 10-bit H.264) or a missing GPU fall back to the CPU, and anything "
+                                  "the GPU flags is decoded again on the CPU. The GPU hides damage inside a "
+                                  "frame, so a GPU check is less thorough than a CPU one.",
+                "input_type":     "select",
+                "select_options": [
+                    {"value": "cuda", "label": "NVIDIA GPU, CPU as backup"},
+                    {"value": "none", "label": "CPU only (most thorough)"},
                 ],
             },
             "fix_mode": {
@@ -191,6 +204,7 @@ def _cfg(settings, check):
         "ffmpeg":              get("ffmpeg") or "ffmpeg",
         "ffprobe":             get("ffprobe") or "ffprobe",
         "check":               check,
+        "hwaccel":             get("decode_hwaccel") or "cuda",
         "fix":                 get("fix_mode") != "report",
         "reencode_damaged":    bool(get("reencode_damaged")),
         "drop_broken_streams": bool(get("drop_broken_streams")),

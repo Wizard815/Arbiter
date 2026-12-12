@@ -21,6 +21,18 @@ doctor.Log.quiet = True
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
+def _have_cuda():
+    if not HAVE_FFMPEG:
+        return False
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-init_hw_device", "cuda",
+                        "-f", "lavfi", "-i", "nullsrc", "-t", "0.1", "-f", "null", "-"],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+HAVE_CUDA = _have_cuda()
+
+
 def ff(*args):
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y"] + list(args), check=True)
 
@@ -126,6 +138,32 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(report["status"], "fixed", report["attempts"])
         self.assertEqual(len(report["attempts"]), 2)
 
+    def test_Doctor_long_subtitle_is_not_a_cut(self):
+        # A/V streams without their own length, subtitles 15s past the end
+        srt = self.p("long.srt")
+        with open(srt, "w") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,000\nhi\n\n2\n00:00:34,000 --> 00:00:35,000\nbye\n")
+        src = self.p("long-sub.mkv")
+        ff("-i", self.good, "-i", srt, "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt",
+           "-map_metadata", "-1", "-fflags", "+bitexact", src)
+        info, check, findings = doctor.examine(src, self.cfg())
+        self.assertNotIn("truncated", {f["kind"] for f in findings}, findings)
+        cut(self.good, self.p("cut-sub.mkv"), 0.6)
+        info, check, findings = doctor.examine(self.p("cut-sub.mkv"), self.cfg())
+        self.assertIn("truncated", {f["kind"] for f in findings})
+
+    def test_Doctor_still_picture_stream_is_not_a_cut(self):
+        # an mjpeg still stored as a plain video stream (not marked cover art)
+        pic, src = self.p("still-pic.mkv"), self.p("still.mkv")
+        ff("-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1", "-c:v", "mjpeg", pic)
+        ff("-i", self.good, "-i", pic, "-map", "0", "-map", "1", "-c", "copy", src)
+        info, check, findings = doctor.examine(src, self.cfg())
+        self.assertTrue(any(doctor.is_still(s) for s in info["streams"]))
+        self.assertEqual([f for f in findings if f["kind"] in doctor.SERIOUS], [], findings)
+        self.assertGreater(check["decoded"], 19)
+        if self.cfg().get("hwaccel") == "cuda" and HAVE_CUDA:
+            self.assertEqual(check["decoder"], "gpu")
+
     def test_Doctor_report_only_does_not_write(self):
         src = self.p("corrupt2.mkv")
         shutil.copy(self.good, src)
@@ -144,6 +182,60 @@ class TestDoctor(unittest.TestCase):
         cut(long, self.p("long_cut.mkv"), 0.5)
         info, check, findings = doctor.examine(self.p("long_cut.mkv"), self.cfg(check="quick"))
         self.assertIn("truncated", {f["kind"] for f in findings})
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class TestGpu(TestDoctor):
+    """GPU first, CPU as backup. Without a GPU the fallback is what runs.
+
+    Inherits every TestDoctor case, so the fixes also run through the GPU path."""
+
+    def cfg(self, **kw):
+        kw.setdefault("hwaccel", "cuda")
+        return super().cfg(**kw)
+
+    def test_Gpu_suits_only_codecs_nvdec_decodes(self):
+        v = lambda c, f, **d: {"codec_type": "video", "codec_name": c, "pix_fmt": f, "disposition": d}
+        a = {"codec_type": "audio", "codec_name": "dts"}
+        self.assertTrue(doctor.gpu_suits({"streams": [v("h264", "yuv420p"), a]}))
+        self.assertTrue(doctor.gpu_suits({"streams": [v("hevc", "yuv420p10le"), v("mjpeg", "yuvj444p", attached_pic=1)]}))
+        self.assertFalse(doctor.gpu_suits({"streams": [v("av1", "yuv420p")]}))
+        self.assertFalse(doctor.gpu_suits({"streams": [v("h264", "yuv420p10le")]}))
+        self.assertFalse(doctor.gpu_suits({"streams": [a]}))
+
+    def test_Gpu_clean_file_is_checked_on_the_gpu(self):
+        info, check, findings = doctor.examine(self.good, self.cfg(hwaccel="cuda"))
+        self.assertEqual(check["decoder"], "gpu" if HAVE_CUDA else "cpu (gpu failed)")
+        self.assertEqual([f for f in findings if f["kind"] in doctor.SERIOUS], [])
+
+    def test_Gpu_missing_device_falls_back_to_cpu(self):
+        old = os.environ.get("CUDA_VISIBLE_DEVICES")
+        os.environ["CUDA_VISIBLE_DEVICES"] = "99"
+        try:
+            info, check, findings = doctor.examine(self.good, self.cfg(hwaccel="cuda"))
+        finally:
+            if old is None:
+                del os.environ["CUDA_VISIBLE_DEVICES"]
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = old
+        self.assertEqual(check["decoder"], "cpu (gpu failed)")
+        self.assertTrue(check["gpu_failed"])
+        self.assertEqual([f for f in findings if f["kind"] in doctor.SERIOUS], [])
+
+    def test_Gpu_problems_are_confirmed_on_the_cpu(self):
+        src = self.p("gpu-corrupt.mkv")
+        shutil.copy(self.good, src)
+        scribble(src, 40)
+        info, check, findings = doctor.examine(src, self.cfg(hwaccel="cuda"))
+        self.assertIn("corrupt", {f["kind"] for f in findings})
+        self.assertIn(check["decoder"], ("gpu, confirmed on cpu", "cpu (gpu failed)"))
+
+    def test_Gpu_cut_file_is_not_decoded_twice(self):
+        cut(self.good, self.p("gpu-cut.mkv"), 0.6)
+        info, check, findings = doctor.examine(self.p("gpu-cut.mkv"), self.cfg())
+        self.assertIn("truncated", {f["kind"] for f in findings})
+        if HAVE_CUDA:
+            self.assertEqual(check["decoder"], "gpu")
 
 
 class TestClassify(unittest.TestCase):

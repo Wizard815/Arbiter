@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.2"
+VERSION = "0.1.4"
 
 DEFAULTS = {
     "ffmpeg": "ffmpeg",
@@ -44,6 +44,7 @@ DEFAULTS = {
     "quick_segments": 5,          # pieces decoded by a quick check
     "quick_segment_seconds": 12,
     "decode_threads": 0,          # 0 lets ffmpeg decide
+    "hwaccel": "none",            # none | cuda (NVIDIA decode, CPU as backup)
     "fix": True,                  # False reports only
     "min_errors": 1,              # errors in a stream before it is re-encoded
     "truncation_errors": 10,      # in a truncated file, this many errors are just the cut
@@ -143,6 +144,7 @@ IGNORE = re.compile(
 # frames whose references came before the seek point; these lines are the
 # decoder saying so, not damage.
 SEEK_BENIGN = re.compile(
+    r"non monotonically increasing dts|"  # the first frames after a seek, not the file
     r"mmco: unref short failure|co located POCs unavailable|"
     r"reference picture missing|Missing reference picture|"
     r"number of reference frames \(\d+\+\d+\) exceeds max|"
@@ -374,7 +376,55 @@ def probe(path, cfg):
     error = None
     if not ok:
         error = (warnings[-1] if warnings else "ffprobe could not read the file")
-    return {"ok": ok, "error": error, "streams": streams, "format": fmt, "warnings": warnings}
+    info = {"ok": ok, "error": error, "streams": streams, "format": fmt, "warnings": warnings}
+    if ok:
+        info["av_tail"] = av_tail(path, info, cfg)
+    return info
+
+
+def av_tail(path, info, cfg, window=900):
+    """Where audio/video packets really stop, when no A/V stream says how long
+    it is. Subtitle tracks often run past the picture and stretch the file's
+    length; without this a full decode called such files cut off.
+
+    Returns None when the streams carry their own length, or when the data
+    itself ends early (a real cut: the file length stays the yardstick)."""
+    av = streams_av(info)
+    if not av or any(stream_seconds(s) for s in av):
+        return None
+    total = media_duration(info)
+    if not total or total <= 30:
+        return None
+    start = max(0.0, total - window)
+    cmd = [cfg["ffprobe"], "-v", "error", "-read_intervals", "%.3f%%" % start,
+           "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0", path]
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                           universal_newlines=True, errors="replace", timeout=300)
+    except subprocess.TimeoutExpired:
+        return None
+    av_idx = {s.get("index") for s in av}
+    last_av = last_any = 0.0
+    for line in p.stdout.splitlines():
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        try:
+            idx = int(parts[0])
+            end = float(parts[1]) + ((fnum(parts[2]) or 0.0) if len(parts) > 2 else 0.0)
+        except ValueError:
+            continue
+        last_any = max(last_any, end)
+        if idx in av_idx:
+            last_av = max(last_av, end)
+    if not last_av or last_any < total * 0.98:
+        return None
+    return last_av
+
+
+def streams_av(info):
+    return [s for s in info.get("streams", [])
+            if is_av(s)]
 
 
 def fnum(value):
@@ -383,6 +433,43 @@ def fnum(value):
         return v if v == v and v >= 0 else None
     except (TypeError, ValueError):
         return None
+
+
+def stream_seconds(s):
+    """How long one stream says it is (None if it does not say)."""
+    d = fnum(s.get("duration"))
+    if d:
+        return d
+    for k, v in (s.get("tags") or {}).items():
+        if k.upper().startswith("DURATION"):
+            m = re.match(r"(\d+):(\d+):([\d.]+)", v or "")
+            if m:
+                return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return None
+
+
+def av_end(info):
+    """Where the picture and sound end. A subtitle track can run past them
+    and stretch the file's length, and nothing can be decoded out there."""
+    ends = [stream_seconds(s) for s in info.get("streams", [])
+            if is_av(s)]
+    ends = [e for e in ends if e]
+    if ends:
+        return max(ends)
+    return info.get("av_tail") or media_duration(info)
+
+
+def segment_maps(info, start):
+    """Video plus the audio tracks that still have sound at `start`. A short
+    track (a commentary that stops early) has no frames there, and that makes
+    ffmpeg stop reporting progress for the whole piece."""
+    maps = video_maps(info)
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "audio":
+            end = stream_seconds(s)
+            if start <= 0 or end is None or end > start + 1:
+                maps += ["-map", "0:%d" % s["index"]]
+    return maps + ["-sn", "-dn"]
 
 
 def media_duration(info):
@@ -401,9 +488,32 @@ def media_duration(info):
     return best or None
 
 
+STILL_CODECS = {"mjpeg", "png", "bmp", "gif", "webp", "tiff", "jpegls"}
+
+
+def is_still(s):
+    """A picture rather than a film: cover art, or a still image stored as an
+    ordinary video stream (mjpeg with no length). It has one frame at 0, so
+    decoding it would hold ffmpeg's progress at 0 for the whole file."""
+    if s.get("codec_type") != "video":
+        return False
+    if (s.get("disposition") or {}).get("attached_pic"):
+        return True
+    return s.get("codec_name") in STILL_CODECS and not (stream_seconds(s) or 0) > 1
+
+
+def video_maps(info):
+    """-map options for every real video stream (no stills)."""
+    out = []
+    for s in info.get("streams", []):
+        if s.get("codec_type") == "video" and not is_still(s):
+            out += ["-map", "0:%d" % s["index"]]
+    return out
+
+
 def is_av(s):
     if s.get("codec_type") == "video":
-        return not (s.get("disposition") or {}).get("attached_pic")
+        return not is_still(s)
     return s.get("codec_type") == "audio"
 
 
@@ -427,7 +537,7 @@ def probe_findings(info):
         why = None
         if t in ("video", "audio") and (not codec or codec == "none"):
             why = "stream has no codec"
-        elif t == "video" and not (s.get("disposition") or {}).get("attached_pic") and (
+        elif t == "video" and not is_still(s) and (
                 not s.get("width") or not s.get("height")):
             why = "video stream has no size"
         elif t == "audio" and (not s.get("channels") or not fnum(s.get("sample_rate"))):
@@ -461,14 +571,31 @@ def codec_map(info):
 # Decode check ("almost watching")
 # --------------------------------------------------------------------------
 
-def decode_check(path, info, cfg, progress=None):
-    """Decode audio and video to nowhere and sort every complaint."""
-    duration = media_duration(info) or 0.0
+def _decode_pass(path, info, cfg, progress=None, gpu=False):
+    """Decode audio and video to nowhere and sort every complaint.
+
+    With gpu=True the video goes through NVDEC; lines saying the GPU could
+    not be used set "gpu_failed" instead of counting as problems."""
+    duration = av_end(info) or 0.0
     tally = Tally(codec_map(info), non_av=non_av_streams(info))
+    gpu_failed = []
+
+    def feed(line):
+        if gpu and GPU_FAILED.search(line):
+            if not gpu_failed:
+                gpu_failed.append(line.strip()[:300])
+            return
+        tally.feed(line)
     base = [cfg["ffmpeg"], "-nostdin", "-hide_banner", "-nostats", "-v", "warning",
             "-progress", "pipe:1"]
     threads = ["-threads", str(cfg["decode_threads"])] if cfg["decode_threads"] else []
-    maps = ["-map", "0:v?", "-map", "0:a?", "-sn", "-dn"]
+    if gpu:
+        # frames stay on the card: nothing is copied back just to be thrown away
+        threads += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    # stills (cover art, mjpeg pictures) are left out: one frame at 0 holds
+    # ffmpeg's progress there, and after a seek they have no frames at all;
+    # either way the file looked cut off
+    maps = video_maps(info) + ["-map", "0:a?", "-sn", "-dn"]
     started = time.time()
     mode = cfg["check"]
     reached_total = 0.0
@@ -480,13 +607,14 @@ def decode_check(path, info, cfg, progress=None):
         seg = float(cfg["quick_segment_seconds"])
         points = [0.0] + [duration * k / (n - 1) for k in range(1, n - 1)] + [max(0.0, duration - seg)]
         for k, start in enumerate(points):
-            cmd = base + threads + ["-ss", "%.3f" % start, "-i", path, "-t", "%.3f" % seg] + maps + ["-f", "null", "-"]
+            cmd = (base + threads + ["-ss", "%.3f" % start, "-i", path, "-t", "%.3f" % seg]
+                   + segment_maps(info, start) + ["-f", "null", "-"])
 
             def piece(f, k=k):
                 if progress:
                     progress((k + f) / len(points))
             tally.after_seek = start > 0
-            rc, reached = run_ffmpeg(cmd, seg, tally.feed, piece, cfg.get("max_ffmpeg_mb"))
+            rc, reached = run_ffmpeg(cmd, seg, feed, piece, cfg.get("max_ffmpeg_mb"))
             tally.after_seek = False
             rcs.append(rc)
             reached_total += reached
@@ -496,7 +624,7 @@ def decode_check(path, info, cfg, progress=None):
     else:
         mode = "full"
         cmd = base + threads + ["-i", path] + maps + ["-f", "null", "-"]
-        rc, reached = run_ffmpeg(cmd, duration, tally.feed, progress, cfg.get("max_ffmpeg_mb"))
+        rc, reached = run_ffmpeg(cmd, duration, feed, progress, cfg.get("max_ffmpeg_mb"))
         rcs.append(rc)
         decoded = reached
 
@@ -518,7 +646,63 @@ def decode_check(path, info, cfg, progress=None):
         "findings": findings,
         "serious": sum(f["count"] for f in findings if f["kind"] in SERIOUS),
         "samples": tally.samples,
+        "decoder": "gpu" if gpu else "cpu",
+        "gpu_failed": gpu_failed[0] if gpu_failed else None,
     }
+
+
+# What NVDEC on the Tesla P4 (Pascal) decodes; anything else stays on the CPU.
+# H.264 only 8-bit 4:2:0 (no Hi10/4:2:2); no AV1 at all.
+GPU_CODECS = {
+    "h264":       {"yuv420p", "yuvj420p"},
+    "hevc":       {"yuv420p", "yuvj420p", "yuv420p10le"},
+    "vp9":        {"yuv420p", "yuv420p10le"},
+    "vp8":        {"yuv420p"},
+    "mpeg2video": {"yuv420p"},
+    "mpeg1video": {"yuv420p"},
+    "mpeg4":      {"yuv420p"},
+    "vc1":        {"yuv420p"},
+}
+CPU_CONFIRMS = ("corrupt", "broken_stream")
+GPU_FAILED = re.compile(
+    r"hwaccel initiali[sz]ation returned error|Failed setup for format cuda|"
+    r"No device available for decoder|Hardware device setup failed|Device creation failed|"
+    r"CUDA_ERROR|cuInit|lacking required capabilities|doesn't support hardware accelerated|"
+    r"Failed to get pixel format|nvdec|cuvid", re.I)
+
+
+def gpu_suits(info):
+    """True when every video stream is one the GPU can decode."""
+    video = [s for s in info["streams"] if s.get("codec_type") == "video" and not is_still(s)]
+    if not video:
+        return False
+    return all(s.get("pix_fmt") in GPU_CODECS.get(s.get("codec_name"), ()) for s in video)
+
+
+def decode_check(path, info, cfg, progress=None):
+    """Decode check: GPU first when enabled, the CPU as backup.
+
+    The GPU decoder hides damage inside a frame instead of reporting it, so
+    anything the GPU pass flags is decoded again on the CPU, whose counts
+    the fix is planned from."""
+    if cfg.get("hwaccel") != "cuda" or not gpu_suits(info):
+        return _decode_pass(path, info, cfg, progress)
+    started = time.time()
+    res = _decode_pass(path, info, cfg, progress, gpu=True)
+    if res["gpu_failed"]:
+        Log.say("GPU decode failed, checking on the CPU:", res["gpu_failed"])
+        why = res["gpu_failed"]
+        res = _decode_pass(path, info, cfg, progress)
+        res["decoder"] = "cpu (gpu failed)"
+        res["gpu_failed"] = why
+    elif any(f["kind"] in CPU_CONFIRMS for f in res["findings"]):
+        # only decode damage depends on the decoder; a cut file or bad
+        # timestamps look the same on both, so those are not decoded twice
+        Log.say("GPU decode found damage, confirming on the CPU")
+        res = _decode_pass(path, info, cfg, progress)
+        res["decoder"] = "gpu, confirmed on cpu"
+    res["seconds"] = round(time.time() - started, 1)
+    return res
 
 
 # --------------------------------------------------------------------------
@@ -730,7 +914,7 @@ def run(path, out_path, cfg, report_path=None):
               "mtime": int(st.st_mtime), "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "status": "clean"}
     info, check, findings = examine(path, cfg, make_progress(0.0, 0.45 if cfg["fix"] else 1.0))
-    report.update({"probe": brief(info), "check": {k: check[k] for k in ("mode", "seconds", "decoded")},
+    report.update({"probe": brief(info), "check": {k: check.get(k) for k in ("mode", "seconds", "decoded", "decoder", "gpu_failed")},
                    "findings": findings, "samples": check["samples"]})
     for f in findings:
         Log.say("found", f["kind"], "in stream %s" % f["stream"] if f["stream"] is not None else "in container",
@@ -810,7 +994,8 @@ def try_fix(cmd, tmp, info, check, cfg, before, attempt):
     if not cfg["verify"]:
         return True, 0, None
     Log.say("checking the fixed file")
-    vinfo, vcheck, vfindings = examine(tmp, cfg, make_progress(0.75, 1.0))
+    # the CPU sees damage the GPU hides, and this decides what is kept
+    vinfo, vcheck, vfindings = examine(tmp, dict(cfg, hwaccel="none"), make_progress(0.75, 1.0))
     after = sum(f["count"] for f in vfindings if f["kind"] in SERIOUS)
     # A fix that loses a lot of length cut out content: refuse it.
     ref = check.get("decoded") or media_duration(info) or 0

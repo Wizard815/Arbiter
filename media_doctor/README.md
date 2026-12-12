@@ -44,6 +44,13 @@ fixed show as failed in Unmanic's history.
   (every file gets a full decode in a worker; slow on a big library, but it
   is the real "watch everything" pass).
 - **Worker check**: *Full decode* (default) or *Quick*.
+- **Decode on**: *NVIDIA GPU, CPU as backup* (default) or *CPU only*. The GPU
+  (NVDEC, `-hwaccel cuda`) does the decode check; the CPU takes over when the
+  GPU cannot decode a file (AV1, 10-bit H.264, 4:2:2, no GPU in the
+  container), and every file the GPU flags is decoded again on the CPU so the
+  fix is planned from exact counts. A fixed file is always verified on the
+  CPU. The container needs the NVIDIA runtime (`--runtime=nvidia`,
+  `NVIDIA_DRIVER_CAPABILITIES` including `video`).
 - **Paths to skip** (default `_original, _broken`): a plain name skips any
   folder or file of that name anywhere in the path; a pattern with `*` or `/`
   is matched against the whole path (`*/Extras/*`, `/library/movie/`). Case
@@ -81,3 +88,7 @@ checks each is found and fixed or refused. Needs ffmpeg with libx264.
   before re-encode" if a few glitches are acceptable.
 - HDR metadata is not carried over when video is re-encoded.
 - A quick check samples the file and can miss damage between the samples.
+- The GPU decoder hides damage inside a frame (bad slice data) instead of
+  reporting it, so a GPU check can pass a file the CPU would flag. Container,
+  timestamp, truncation and audio problems are still found. Use *CPU only*
+  for the most thorough pass.
