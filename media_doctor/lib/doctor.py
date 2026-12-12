@@ -56,6 +56,7 @@ DEFAULTS = {
     "output_container": "keep",   # keep | mkv (the plugin picks the out path)
     "verify": True,
     "min_duration_ratio": 0.97,   # a fix may not lose more than this
+    "max_ffmpeg_mb": 6144,        # RAM one ffmpeg may hold before it is stopped (0 = no limit)
 }
 
 # --------------------------------------------------------------------------
@@ -278,21 +279,59 @@ def _stop_children(signum, _frame):
     sys.exit(128 + signum)
 
 
-def run_ffmpeg(cmd, duration, on_line, on_progress=None):
+class DecodeAborted(RuntimeError):
+    """ffmpeg was stopped from outside (memory watchdog, OOM killer, a signal).
+    Nothing is known about the file then: never treat it as damage."""
+
+
+def _rss_mb(pid):
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def run_ffmpeg(cmd, duration, on_line, on_progress=None, max_mb=None):
     """Run ffmpeg with `-progress pipe:1`; stderr lines go to on_line.
 
+    A watchdog kills ffmpeg once it holds more than max_mb of RAM (default
+    DEFAULTS["max_ffmpeg_mb"]; 0 = no limit) and raises DecodeAborted, as
+    does any death by signal. 2026-12-11: a decode check grew to 116 GB and
+    hung the whole server.
+
     Returns (returncode, seconds decoded)."""
+    if max_mb is None:
+        max_mb = DEFAULTS["max_ffmpeg_mb"]
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, universal_newlines=True,
                             errors="replace")
     _children.append(proc)
+    over = []
 
     def read_err():
         for line in proc.stderr:
             on_line(line)
 
+    def watch():
+        while proc.poll() is None:
+            mb = _rss_mb(proc.pid)
+            if mb > max_mb:
+                over.append(mb)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return
+            time.sleep(0.5)
+
     t = threading.Thread(target=read_err, daemon=True)
     t.start()
+    if max_mb:
+        threading.Thread(target=watch, daemon=True).start()
     reached = 0.0
     for line in proc.stdout:
         key, _, value = line.strip().partition("=")
@@ -305,6 +344,10 @@ def run_ffmpeg(cmd, duration, on_line, on_progress=None):
     proc.stdout.close()
     proc.stderr.close()
     _children.remove(proc)
+    if over:
+        raise DecodeAborted("ffmpeg used %d MB of RAM (limit %d MB) and was stopped" % (over[0], max_mb))
+    if proc.returncode is not None and proc.returncode < 0:
+        raise DecodeAborted("ffmpeg was killed by signal %d" % -proc.returncode)
     return proc.returncode, reached
 
 
@@ -443,7 +486,7 @@ def decode_check(path, info, cfg, progress=None):
                 if progress:
                     progress((k + f) / len(points))
             tally.after_seek = start > 0
-            rc, reached = run_ffmpeg(cmd, seg, tally.feed, piece)
+            rc, reached = run_ffmpeg(cmd, seg, tally.feed, piece, cfg.get("max_ffmpeg_mb"))
             tally.after_seek = False
             rcs.append(rc)
             reached_total += reached
@@ -453,7 +496,7 @@ def decode_check(path, info, cfg, progress=None):
     else:
         mode = "full"
         cmd = base + threads + ["-i", path] + maps + ["-f", "null", "-"]
-        rc, reached = run_ffmpeg(cmd, duration, tally.feed, progress)
+        rc, reached = run_ffmpeg(cmd, duration, tally.feed, progress, cfg.get("max_ffmpeg_mb"))
         rcs.append(rc)
         decoded = reached
 
@@ -759,7 +802,7 @@ def try_fix(cmd, tmp, info, check, cfg, before, attempt):
         if len(err_lines) < 40 and line.strip():
             err_lines.append(line.rstrip()[:300])
     duration = media_duration(info) or check.get("decoded") or 0
-    rc, _ = run_ffmpeg(cmd, duration, keep_line, make_progress(0.45, 0.75))
+    rc, _ = run_ffmpeg(cmd, duration, keep_line, make_progress(0.45, 0.75), cfg.get("max_ffmpeg_mb"))
     if rc != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
         attempt["errors"] = err_lines
         attempt["why_rejected"] = "ffmpeg failed (exit %s): %s" % (rc, err_lines[-1] if err_lines else "")

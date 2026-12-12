@@ -223,5 +223,25 @@ class TestExclude(unittest.TestCase):
         self.assertEqual(doctor.exclude_patterns(" a ,\n b,, "), ["a", "b"])
 
 
+class TestMemoryWatchdog(unittest.TestCase):
+    """2026-12-11: one decode check grew to 116 GB and hung the server."""
+    HOG = [sys.executable, "-c",
+           "import time\nx = []\nfor _ in range(400):\n    x.append(bytearray(1 << 20)); time.sleep(0.005)\ntime.sleep(5)"]
+
+    def test_stops_a_process_over_the_limit(self):
+        with self.assertRaises(doctor.DecodeAborted) as cm:
+            doctor.run_ffmpeg(self.HOG, 1, lambda line: None, max_mb=64)
+        self.assertIn("RAM", str(cm.exception))
+
+    def test_leaves_a_small_process_alone(self):
+        rc, _ = doctor.run_ffmpeg([sys.executable, "-c", "pass"], 1, lambda line: None, max_mb=64)
+        self.assertEqual(rc, 0)
+
+    def test_killed_by_signal_is_not_a_result(self):
+        cmd = [sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"]
+        with self.assertRaises(doctor.DecodeAborted):
+            doctor.run_ffmpeg(cmd, 1, lambda line: None, max_mb=0)
+
+
 if __name__ == "__main__":
     unittest.main()
