@@ -28,7 +28,12 @@ exclude = ["_original", "_broken"]
 threads = 2                    # files checked at once
 decode_threads = 4             # ffmpeg threads per check
 recheck_days = 90
-deep_checks_per_day = 20       # healthy files sent for a full Media Doctor decode each day
+deep_checks_per_day = 20
+recheck_after_repair_hours = 2  # look again this long after Media Doctor had a file       # healthy files sent for a full Media Doctor decode each day
+
+[redownload]                   # a file still broken after its repair is deleted by Sonarr/Radarr and searched again
+enabled = false                   # (a full decode confirms the damage first)
+max_per_day = 10
 
 [audit]
 enabled = true
@@ -84,3 +89,21 @@ key_file = "/keys/seerr.json"
 
 [web]
 port = 8095
+
+[tracks]                       # Dolby Vision flag, audio languages and English subtitles of every file
+enabled = true
+dual_roots = ["/library/anime-show", "/library/anime-movie"]   # fake-dual-audio check only here
+checks = ["dolby_vision", "fake_dual", "forced_only_subs", "sub_wrongly_forced", "sub_looks_forced"]
+
+[transcode]                    # old-codec files go to their own Unmanic library, whose video_transcoder makes HEVC
+enabled = false
+codecs = ["h264", "vc1", "mpeg4", "mpeg2video", "wmv3", "msmpeg4v3"]
+max_pending = 8
+max_per_day = 1000
+retry_days = 7
+dolby_vision = false           # also send Dolby Vision files; needs video_transcoder force_transcode on (else HEVC-DV is skipped)
+
+[transcode.libraries]          # library root -> Unmanic library id
+"/library/show" = 5
+"/library/movie" = 6
+

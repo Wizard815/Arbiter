@@ -10,6 +10,7 @@ import time
 from . import VERSION, governor, metrics, profile, state as state_mod, web
 from .audit import Auditor
 from .clients import Arr, Seerr, Unmanic, read_key
+from .redownload import Redownloader
 from .scanner import Scanner
 
 log = logging.getLogger("arbiter")
@@ -34,7 +35,8 @@ class Arbiter:
                 self.apps[name] = Seerr(conf["url"], key) if name == "seerr" else Arr(name, conf["url"], key)
             except Exception as e:
                 log.warning("app %s not usable: %s", name, e)
-        self.scanner = Scanner(prof, self.state, self.unmanic, self.scan_gate)
+        self.redownloader = Redownloader(prof, self.state, self.apps)
+        self.scanner = Scanner(prof, self.state, self.unmanic, self.scan_gate, self.redownloader)
         self.auditor = Auditor(prof, self.state, self.apps)
 
     def scan_gate(self):

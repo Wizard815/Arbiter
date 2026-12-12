@@ -84,6 +84,16 @@ class Unmanic:
         r = self.post("/pending/tasks", body)
         return int(r.get("recordsFiltered", r.get("recordsTotal", 0)))
 
+    def busy_with(self, path):
+        """True while Unmanic still has this file waiting or in a worker."""
+        import os
+        name = os.path.basename(path)
+        if any(w.get("current_file") == name for w in self.workers()):
+            return True
+        r = self.post("/pending/tasks", {"start": 0, "length": 50, "search_value": name})
+        return any(t.get("abspath") == path or os.path.basename(t.get("abspath", "")) == name
+                   for t in r.get("results", []))
+
     def queue(self, path, library_id):
         return self.post("/pending/create", {"path": path, "library_id": library_id})
 
@@ -102,6 +112,12 @@ class Arr:
 
     def put(self, path, body):
         return _call("PUT", self.base + path, body, headers=self.h, timeout=120)
+
+    def post(self, path, body):
+        return _call("POST", self.base + path, body, headers=self.h, timeout=120)
+
+    def delete(self, path):
+        return _call("DELETE", self.base + path, headers=self.h, timeout=120)
 
 
 class Seerr:

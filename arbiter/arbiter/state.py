@@ -25,6 +25,11 @@ class State:
         self.lock = threading.Lock()
         with self._conn() as c:
             c.executescript(SCHEMA)
+            have = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+            for col, typ in (("vcodec", "TEXT"), ("transcode_at", "REAL"), ("dv", "INTEGER"),
+                             ("tracks", "TEXT"), ("tracks_at", "REAL")):
+                if col not in have:
+                    c.execute("ALTER TABLE files ADD COLUMN %s %s" % (col, typ))
 
     def _conn(self):
         return sqlite3.connect(self.path, timeout=60)
@@ -53,6 +58,21 @@ class State:
     def mark(self, path, field):
         assert field in ("deep_at", "queued_at")
         self.q("UPDATE files SET %s=? WHERE path=?" % field, (time.time(), path))
+
+    def set_codec(self, path, codec):
+        self.q("UPDATE files SET vcodec=? WHERE path=?", (codec or "none", path))
+
+    def codec_of(self, path):
+        r = self.q("SELECT vcodec FROM files WHERE path=?", (path,), one=True)
+        return r[0] if r else None
+
+    def set_tracks(self, path, summary):
+        self.q("UPDATE files SET dv=?, tracks=?, tracks_at=? WHERE path=?",
+               (1 if summary.get("dv") else 0, json.dumps(summary), time.time(), path))
+
+    def tracks_at(self, path):
+        r = self.q("SELECT tracks_at FROM files WHERE path=?", (path,), one=True)
+        return r[0] if r else None
 
     def counts(self):
         return dict(self.q("SELECT status, COUNT(*) FROM files GROUP BY status"))

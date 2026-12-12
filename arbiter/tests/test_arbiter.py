@@ -140,5 +140,59 @@ class TestAudit(unittest.TestCase):
         self.assertIsNone(runtime_minutes(""))
 
 
+class TestRedownload(unittest.TestCase):
+    def test_Paths_map_to_the_app_and_its_owner(self):
+        from arbiter.redownload import Redownloader, to_app_path
+        lr = {"/media/Show": "/library/show", "/media/Movie": "/library/movie"}
+        self.assertEqual(to_app_path("/library/show/Lost/S01/a.mkv", lr), "/media/Show/Lost/S01/a.mkv")
+        self.assertIsNone(to_app_path("/library/showtime/a.mkv", lr))
+        prof = {"audit": {"local_roots": lr, "roots": {"sonarr": {"live": "/media/Show"},
+                                                        "radarr": {"live": "/media/Movie"}}}}
+        r = Redownloader(prof, None, {"sonarr": 1, "radarr": 2})
+        self.assertEqual(r.owner("/media/Movie/Up (2009)/Up.mkv"), "radarr")
+        self.assertFalse(r.enabled())
+
+
+
+class TranscodeTests(unittest.TestCase):
+    def test_H264_goes_to_its_own_library_within_limits(self):
+        import tempfile
+        from arbiter.scanner import Scanner, video_codec
+        from arbiter.state import State
+        from arbiter import profile as profmod
+        d = tempfile.mkdtemp()
+        st = State(d)
+        files = {}
+        for name, codec, status in (("a.mkv", "h264", "clean"), ("b.mkv", "hevc", "clean"),
+                                    ("c.mkv", "h264", "damaged"), ("d.mkv", "h264", "clean")):
+            root = "anime-show" if name != "d.mkv" else "movie"
+            path = os.path.join(d, root, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w").close()
+            st.record_file(path, 1, 1, status, "")
+            st.set_codec(path, codec)
+            files[name] = path
+
+        class FakeUnmanic:
+            queued = []
+            def pending_count(self, lib):
+                return 0
+            def queue(self, path, lib):
+                self.queued.append((os.path.basename(path), lib))
+
+        prof = profmod._merge(profmod.copy.deepcopy(profmod.DEFAULTS), {"transcode": {
+            "enabled": True, "max_pending": 1, "libraries": {os.path.join(d, "anime-show"): 1,
+                                                             os.path.join(d, "movie"): 6}}})
+        u = FakeUnmanic()
+        sc = Scanner(prof, st, u, lambda: True)
+        sc.feed_transcode()
+        self.assertEqual(len(u.queued), 1)          # max_pending respected
+        sc.t["max_pending"] = 10
+        sc.feed_transcode()
+        self.assertEqual(sorted(u.queued), [("a.mkv", 1), ("d.mkv", 6)])  # never hevc, never damaged, no repeats
+        self.assertEqual(video_codec([{"codec_type": "video", "codec_name": "mjpeg",
+                                       "disposition": {"attached_pic": 1}},
+                                      {"codec_type": "video", "codec_name": "h264"}]), "h264")
+
 if __name__ == "__main__":
     unittest.main()

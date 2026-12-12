@@ -32,6 +32,25 @@ DEFAULTS = {
         "recheck_days": 90,
         "deep_checks_per_day": 20,
         "start_delay_seconds": 30,
+        "recheck_after_repair_hours": 2,
+    },
+    "transcode": {
+        "enabled": False,
+        "codecs": ["h264"],       # video codecs handed to Unmanic to become HEVC
+        "max_pending": 4,         # transcode jobs waiting in Unmanic at once
+        "max_per_day": 40,
+        "retry_days": 7,          # still this codec this long after being sent: send again
+        "libraries": {},          # library root -> Unmanic library id
+        "dolby_vision": False,    # also send Dolby Vision files (any codec) to become plain HEVC
+    },
+    "tracks": {
+        "enabled": False,         # read DV, audio languages and English subtitles of every file
+        "dual_roots": ["/library/anime-show", "/library/anime-movie"],  # fake-dual check only here
+        "checks": ["dolby_vision", "fake_dual", "forced_only_subs", "sub_wrongly_forced", "sub_looks_forced"],
+    },
+    "redownload": {
+        "enabled": False,
+        "max_per_day": 10,
     },
     "audit": {
         "enabled": True,

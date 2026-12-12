@@ -2,3 +2,5 @@ media_doctor.zip
 __pycache__/
 *.pyc
 data/
+arbiter/compose.override.yaml
+*.bak-*

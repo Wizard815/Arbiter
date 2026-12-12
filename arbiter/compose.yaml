@@ -1,4 +1,6 @@
-# docker compose -f arbiter/compose.yaml up -d --build   (from the repository root)
+# docker compose -f arbiter/compose.yaml up -d --build   (from the repository root; first time)
+# updates: git pull && docker restart arbiter
+# with a local arbiter/compose.override.yaml, pass it too: -f arbiter/compose.yaml -f arbiter/compose.override.yaml
 # Paths below are for Wizard's Unraid server; adjust the volumes for another host.
 name: arbiter
 services:
@@ -19,6 +21,11 @@ services:
     networks: [plexnet, ai_net]
     volumes:
       - ../data:/config                  # profile.toml and arbiter.db
+      # code runs from the repo, not the copy baked into the image: after a
+      # `git pull` an update is just `docker restart arbiter`. Rebuild only when
+      # the Dockerfile itself (Python, ffmpeg) changes.
+      - ./arbiter:/app/arbiter:ro
+      - ../media_doctor/lib/doctor.py:/app/doctor.py:ro
       # the same library paths Unmanic sees, read only
       - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Show:/library/anime-show:ro
       - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Movie:/library/anime-movie:ro
