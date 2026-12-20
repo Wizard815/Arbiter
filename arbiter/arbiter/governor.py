@@ -12,6 +12,10 @@ Order of escalation when a limit is crossed:
 When every reading is `calm_margin` points under its limit for
 `calm_seconds`, it undoes this one step at a time: resume the oldest worker
 it paused, then add slots back up to `max_workers`.
+
+A worker stays in `paused` until Unmanic itself shows it no longer paused,
+so a resume or terminate that fails is tried again instead of forgotten
+(forgetting left workers paused for good: nothing would ever resume them).
 """
 from dataclasses import dataclass, field
 
@@ -82,7 +86,6 @@ def decide(now, m, workers, slots, st, lim):
                 and now - st.last_action >= lim["over_grace_seconds"]:
             victim = ours[-1]["id"]
             acts.append(("terminate", victim))
-            st.paused.discard(victim)
             st.last_action = now
         return acts
 
@@ -98,7 +101,6 @@ def decide(now, m, workers, slots, st, lim):
     if now - st.calm_since >= lim["calm_seconds"] and now - st.last_action >= lim["calm_seconds"]:
         if ours:
             acts.append(("resume", ours[0]["id"]))
-            st.paused.discard(ours[0]["id"])
             st.last_action = now
         elif slots < maxw:
             acts.append(("slots", slots + 1))
