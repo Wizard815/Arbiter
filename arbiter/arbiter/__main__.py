@@ -9,7 +9,9 @@ import time
 
 from . import VERSION, governor, metrics, profile, state as state_mod, web
 from .audit import Auditor
-from .clients import Arr, Seerr, Unmanic, read_key
+from .clients import Arr, Sabnzbd, Seerr, Unmanic, read_key
+from .fastlane import FastLane
+from .sabclean import SabClean
 from .redownload import Redownloader
 from .scanner import Scanner
 
@@ -34,12 +36,15 @@ class Arbiter:
         for name, conf in prof["apps"].items():
             try:
                 key = read_key(conf["key_file"])
-                self.apps[name] = Seerr(conf["url"], key) if name == "seerr" else Arr(name, conf["url"], key)
+                cls = {"seerr": Seerr, "sabnzbd": Sabnzbd}.get(name)
+                self.apps[name] = cls(conf["url"], key) if cls else Arr(name, conf["url"], key)
             except Exception as e:
                 log.warning("app %s not usable: %s", name, e)
         self.redownloader = Redownloader(prof, self.state, self.apps)
         self.scanner = Scanner(prof, self.state, self.unmanic, self.scan_gate, self.redownloader)
         self.auditor = Auditor(prof, self.state, self.apps)
+        self.fastlane = FastLane(prof["fastlane"], self.apps, self.state)
+        self.sabclean = SabClean(prof["sabclean"], self.apps.get("sabnzbd"), self.apps, self.state)
 
     def scan_gate(self):
         return not self.stop.is_set() and governor.scanning_allowed(self.m, self.lim)
@@ -125,6 +130,48 @@ class Arbiter:
             self.auditor.run_once()
             self.stop.wait(float(self.p["audit"]["interval_hours"]) * 3600)
 
+    def sabclean_loop(self):
+        self.stop.wait(300)
+        while not self.stop.is_set():
+            try:
+                self.sabclean.run_once()
+            except Exception as e:
+                log.warning("SAB clean-up failed: %s", e)
+            self.stop.wait(float(self.p["sabclean"].get("interval_hours", 24)) * 3600)
+
+    def _first_episodes(self, series):
+        try:
+            self.fastlane.first_episodes(series)
+        except Exception as e:
+            log.warning("fast lane first episodes %s failed: %s", series.get("id"), e)
+
+    def on_hook(self, app, body):
+        """Sonarr SeriesAdd / Radarr MovieAdded: place the new title now."""
+        ev = body.get("eventType")
+        item = body.get("series") if app == "sonarr" else body.get("movie")
+        if ev == "Test":
+            self.state.event("hook", "%s webhook test received" % app)
+            return
+        if ev == "Grab":
+            try:
+                self.fastlane.on_grab(app, body)
+            except Exception as e:
+                log.warning("fast lane %s failed: %s", app, e)
+            return
+        if ev == "SeriesAdd" and item and item.get("id") is not None:
+            # in its own thread: it waits for Sonarr to load the episodes
+            threading.Thread(target=self._first_episodes, args=(item,), daemon=True, name="fastlane").start()
+        if not (self.p["audit"]["enabled"] and self.p["audit"].get("hook", True)):
+            return
+        if ev not in ("SeriesAdd", "MovieAdded") or not item or item.get("id") is None:
+            return
+        try:
+            res = self.auditor.place_now(app, item["id"])
+            if res and res["moved"]:
+                self.state.event("hook", "%s added %s: moved %s" % (app, item.get("title"), ", ".join(res["moved"])))
+        except Exception as e:
+            log.warning("hook %s %s failed: %s", app, item.get("id"), e)
+
     # status -----------------------------------------------------------------
     def snapshot(self):
         names = {w["id"]: w.get("name", w["id"]) for w in self.workers}
@@ -147,12 +194,16 @@ class Arbiter:
         }
 
     def run(self):
-        web.serve(self.p["web"]["port"], self.snapshot, self.state.open_findings)
+        hook = self.on_hook if (self.p["audit"]["enabled"] and self.p["audit"].get("hook", True)) \
+            or self.fastlane.enabled() else None
+        web.serve(self.p["web"]["port"], self.snapshot, self.state.open_findings, hook)
         threads = [threading.Thread(target=self.govern_loop, name="governor", daemon=True)]
         if self.p["scan"]["enabled"]:
             threads.append(threading.Thread(target=self.scanner.run, name="scanner", daemon=True))
         if self.p["audit"]["enabled"]:
             threads.append(threading.Thread(target=self.audit_loop, name="audit", daemon=True))
+        if self.sabclean.enabled():
+            threads.append(threading.Thread(target=self.sabclean_loop, name="sabclean", daemon=True))
         for t in threads:
             t.start()
         self.state.event("start", "Arbiter %s started with profile %s" % (VERSION, self.p["name"]))

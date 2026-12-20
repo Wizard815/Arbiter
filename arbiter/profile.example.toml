@@ -60,6 +60,12 @@ cartoon = "cartoon"
 [audit.tags.radarr]
 cartoon = "cartoon"
 
+[audit.profiles.sonarr]        # optional: quality profile a title gets when it is moved into a class
+# anime = "Anime"
+
+[audit.profiles.radarr]
+# anime = "Anime"
+
 [audit.overrides]              # "Title" or "Title (Year)" = "anime" | "cartoon" | "live" | "ignore"
 # "RWBY" = "anime"
 
@@ -85,7 +91,21 @@ key_file = "/keys/readarr.xml"
 
 [apps.seerr]
 url = "http://192.168.20.5:5055"
-key_file = "/keys/seerr.json"
+key_file = "/keys/seerr/settings.json"
+
+[apps.sabnzbd]                 # fast lane: Seerr-requested grabs jump to the top of SABnzbd
+url = "http://sabnzbdvpn:8080"
+key_file = "/keys/sabnzbd/sabnzbd.ini"
+
+[fastlane]
+enabled = true
+window_hours = 48              # a grab counts as "requested" for this long after the Seerr request
+first_episodes = 3             # new requested series: search these first missing episodes at once
+
+[sabclean]                     # daily: delete downloads SAB or Sonarr/Radarr marked failed
+enabled = true
+roots = ["/sab-done"]          # SAB's completed folder; each category folder inside is looked at
+min_age_hours = 24
 
 [web]
 port = 8095

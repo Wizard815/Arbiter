@@ -17,6 +17,7 @@ With `action = "fix"` misplaced titles are moved with the app's own editor
 """
 import logging
 import re
+import threading
 import time
 
 log = logging.getLogger("arbiter.audit")
@@ -91,13 +92,15 @@ class Auditor:
         self.apps = apps          # {'sonarr': Arr, 'radarr': Arr, 'readarr': Arr, 'seerr': Seerr}
         self.last_run = None
         self.last_summary = {}
+        self.lock = threading.Lock()     # one audit or hook check at a time
 
     def _f(self, seen, key, source, kind, severity, title, detail, data=None):
         seen.add(key)
         self.state.upsert_finding(key, source, kind, severity, title, detail, data)
 
     # placement + runtime -----------------------------------------------
-    def placement(self, app, seen, moves):
+    def placement(self, app, seen, moves, only_id=None):
+        """Check placement of every title, or of one (only_id) for a webhook."""
         arr = self.apps.get(app)
         roots = self.a["roots"].get(app) or {}
         if not arr or not roots:
@@ -105,7 +108,8 @@ class Auditor:
         tags = {t["id"]: t["label"] for t in arr.get("/tag")}
         label_to_id = {v.lower(): k for k, v in tags.items()}
         class_tags = self.a["tags"].get(app) or {}
-        items = arr.get("/series" if app == "sonarr" else "/movie")
+        res = "/series" if app == "sonarr" else "/movie"
+        items = [arr.get("%s/%d" % (res, only_id))] if only_id is not None else arr.get(res)
         other_roots = self.a["roots"].get("radarr" if app == "sonarr" else "sonarr") or {}
         try:
             auto = location_tags(arr.get("/autotagging"))
@@ -131,7 +135,7 @@ class Auditor:
                 detail = "is in %s but looks %s (%s); belongs in %s" % (
                     path.rsplit("/", 1)[0], {"live": "live action"}.get(cls, cls), why, want)
                 data = {"app": app, "id": it["id"], "path": path, "class": cls, "want": want}
-                if self.a["action"] == "fix" and len(moves) < self.a["max_moves_per_run"]:
+                if self.a["action"] == "fix" and (only_id is not None or len(moves) < self.a["max_moves_per_run"]):
                     try:
                         self.move(app, arr, it, cls, want, auto, class_tags, label_to_id)
                         moves.append(it["title"])
@@ -175,6 +179,15 @@ class Auditor:
         tag = (class_tags.get(cls) or "").lower()
         if tag in label_to_id:
             arr.put(editor, {ids: [it["id"]], "tags": [label_to_id[tag]], "applyTags": "add"})
+        # the class's quality profile, so e.g. an anime movie gets the anime
+        # profile before it is grabbed, not a release it will later replace
+        pname = ((self.a.get("profiles") or {}).get(app) or {}).get(cls)
+        if pname:
+            pid = next((p["id"] for p in arr.get("/qualityprofile") if p["name"].lower() == pname.lower()), None)
+            if pid is None:
+                log.warning("audit: no %s quality profile named %r", app, pname)
+            elif pid != it.get("qualityProfileId"):
+                arr.put(editor, {ids: [it["id"]], "qualityProfileId": pid})
 
     def runtimes(self, app, seen):
         arr = self.apps.get(app)
@@ -261,7 +274,22 @@ class Auditor:
         return n
 
     # run -------------------------------------------------------------------
+    def place_now(self, app, item_id):
+        """Webhook path: check one new title right away (no move limit)."""
+        if app not in ("sonarr", "radarr"):
+            return None
+        with self.lock:
+            moves = []
+            n = self.placement(app, set(), moves, only_id=int(item_id))
+        if moves:
+            log.info("hook: %s %s moved: %s", app, item_id, moves)
+        return {"misplaced": n, "moved": moves}
+
     def run_once(self):
+        with self.lock:
+            return self._run_once()
+
+    def _run_once(self):
         seen, moves, summary = set(), [], {}
         for label, fn in (("placement_sonarr", lambda: self.placement("sonarr", seen, moves)),
                           ("placement_radarr", lambda: self.placement("radarr", seen, moves)),

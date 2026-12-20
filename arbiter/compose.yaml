@@ -25,6 +25,8 @@ services:
       # `git pull` an update is just `docker restart arbiter`. Rebuild only when
       # the Dockerfile itself (Python, ffmpeg) changes.
       - ./arbiter:/app/arbiter:ro
+      # SABnzbd's completed folder, writable: the daily clean-up of failed downloads
+      - /mnt/user/OnePiece/MediaPlundered/Prep-Work/SABNZB/done:/sab-done
       - ../media_doctor/lib/doctor.py:/app/doctor.py:ro
       # the same library paths Unmanic sees, read only
       - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Show:/library/anime-show:ro
@@ -37,7 +39,11 @@ services:
       - /mnt/user/appdata/binhex-sonarr/config.xml:/keys/sonarr.xml:ro
       - /mnt/user/appdata/binhex-radarr/config.xml:/keys/radarr.xml:ro
       - /mnt/user/appdata/binhex-readarr/config.xml:/keys/readarr.xml:ro
-      - /mnt/user/appdata/seerr/settings.json:/keys/seerr.json:ro
+      # Seerr replaces settings.json on every save, which leaves a single-file
+      # bind mount pointing at the old, deleted file (Stale file handle), so
+      # mount its folder instead
+      - /mnt/user/appdata/seerr:/keys/seerr:ro
+      - /mnt/user/appdata/binhex-sabnzbdvpn:/keys/sabnzbd:ro   # sabnzbd.ini, for the fast lane
 networks:
   plexnet:
     external: true

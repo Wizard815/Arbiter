@@ -2,6 +2,7 @@
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -37,6 +38,11 @@ def read_key(path):
         text = f.read()
     if path.endswith(".json"):
         return json.loads(text)["main"]["apiKey"]
+    if path.endswith(".ini"):          # SABnzbd
+        m = re.search(r"^api_key\s*=\s*(\S+)", text, re.M)
+        if not m:
+            raise ValueError("no api_key in %s" % path)
+        return m.group(1)
     m = re.search(r"<ApiKey>([^<]+)</ApiKey>", text)
     if not m:
         raise ValueError("no <ApiKey> in %s" % path)
@@ -98,6 +104,18 @@ class Unmanic:
         return any(t.get("abspath") == path or os.path.basename(t.get("abspath", "")) == name
                    for t in r.get("results", []))
 
+    def last_task(self, path, since):
+        """Unmanic's newest finished task for this file since `since`:
+        True (worked), False (failed) or None (no such task: it was dropped)."""
+        import os
+        name = os.path.basename(path)
+        r = self.post("/history/tasks", {"start": 0, "length": 20, "search_value": name})
+        done = [t for t in r.get("results", [])
+                if t.get("task_label") == name and (t.get("finish_time") or 0) >= since]
+        if not done:
+            return None
+        return bool(max(done, key=lambda t: t["finish_time"]).get("task_success"))
+
     def queue(self, path, library_id):
         return self.post("/pending/create", {"path": path, "library_id": library_id})
 
@@ -131,3 +149,18 @@ class Seerr:
 
     def get(self, path):
         return _call("GET", self.base + path, headers=self.h)
+
+
+class Sabnzbd:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/api"
+        self.key = key
+
+    def api(self, **params):
+        params.update(output="json", apikey=self.key)
+        return _call("GET", self.base + "?" + urllib.parse.urlencode(params))
+
+    def bump(self, nzo_id):
+        """High priority and the top of the queue."""
+        self.api(mode="queue", name="priority", value=nzo_id, value2=1)
+        self.api(mode="switch", value=nzo_id, value2=0)
