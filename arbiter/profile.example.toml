@@ -60,6 +60,12 @@ cartoon = "cartoon"
 [audit.tags.radarr]
 cartoon = "cartoon"
 
+[audit.profiles.sonarr]        # optional: quality profile a title gets when it is moved into a class
+# anime = "Anime"
+
+[audit.profiles.radarr]
+# anime = "Anime"
+
 [audit.overrides]              # "Title" or "Title (Year)" = "anime" | "cartoon" | "live" | "ignore"
 # "RWBY" = "anime"
 

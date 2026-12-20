@@ -125,6 +125,22 @@ class Arbiter:
             self.auditor.run_once()
             self.stop.wait(float(self.p["audit"]["interval_hours"]) * 3600)
 
+    def on_hook(self, app, body):
+        """Sonarr SeriesAdd / Radarr MovieAdded: place the new title now."""
+        ev = body.get("eventType")
+        item = body.get("series") if app == "sonarr" else body.get("movie")
+        if ev == "Test":
+            self.state.event("hook", "%s webhook test received" % app)
+            return
+        if ev not in ("SeriesAdd", "MovieAdded") or not item or item.get("id") is None:
+            return
+        try:
+            res = self.auditor.place_now(app, item["id"])
+            if res and res["moved"]:
+                self.state.event("hook", "%s added %s: moved %s" % (app, item.get("title"), ", ".join(res["moved"])))
+        except Exception as e:
+            log.warning("hook %s %s failed: %s", app, item.get("id"), e)
+
     # status -----------------------------------------------------------------
     def snapshot(self):
         names = {w["id"]: w.get("name", w["id"]) for w in self.workers}
@@ -147,7 +163,8 @@ class Arbiter:
         }
 
     def run(self):
-        web.serve(self.p["web"]["port"], self.snapshot, self.state.open_findings)
+        hook = self.on_hook if self.p["audit"]["enabled"] and self.p["audit"].get("hook", True) else None
+        web.serve(self.p["web"]["port"], self.snapshot, self.state.open_findings, hook)
         threads = [threading.Thread(target=self.govern_loop, name="governor", daemon=True)]
         if self.p["scan"]["enabled"]:
             threads.append(threading.Thread(target=self.scanner.run, name="scanner", daemon=True))

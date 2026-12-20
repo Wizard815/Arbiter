@@ -239,5 +239,76 @@ class TestStateAndClient(unittest.TestCase):
         self.assertEqual(seen, [("DELETE", "http://u:8888/unmanic/api/v2/workers/worker/terminate",
                                  {"worker_id": "Default-2"})])
 
+
+class FakeArr:
+    def __init__(self, items, profiles):
+        self.items = {i["id"]: i for i in items}
+        self.profiles = profiles
+        self.puts = []
+
+    def get(self, path):
+        if path == "/tag":
+            return [{"id": 1, "label": "anime"}, {"id": 4, "label": "cartoon"}]
+        if path == "/qualityprofile":
+            return self.profiles
+        if path == "/autotagging":
+            return []
+        if path.startswith("/movie/"):
+            return self.items[int(path.rsplit("/", 1)[1])]
+        if path == "/movie":
+            return list(self.items.values())
+        raise AssertionError(path)
+
+    def put(self, path, body):
+        self.puts.append((path, body))
+
+
+class TestHookPlacement(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from arbiter.state import State
+        self.state = State(tempfile.mkdtemp())
+
+    def auditor(self, arr):
+        from arbiter.audit import Auditor
+        prof = {"audit": {"action": "fix", "max_moves_per_run": 0,
+                          "roots": {"radarr": {"anime": "/media/Anime-Movie", "cartoon": "/media/Cartoon-Movie",
+                                               "live": "/media/Movie"}, "sonarr": {}},
+                          "tags": {"radarr": {"cartoon": "cartoon"}}, "overrides": {},
+                          "profiles": {"radarr": {"anime": "Anime"}}}}
+        return Auditor(prof, self.state, {"radarr": arr})
+
+    def test_Hook_moves_one_new_title_and_sets_its_profile(self):
+        akira = {"id": 7, "title": "Akira", "year": 1988, "path": "/media/Movie/Akira (1988)",
+                 "genres": ["Animation"], "originalLanguage": {"name": "Japanese"}, "tags": [], "qualityProfileId": 1}
+        other = {"id": 8, "title": "Shrek", "year": 2001, "path": "/media/Movie/Shrek (2001)",
+                 "genres": ["Animation"], "originalLanguage": {"name": "English"}, "tags": [], "qualityProfileId": 1}
+        arr = FakeArr([akira, other], [{"id": 1, "name": "Any"}, {"id": 7, "name": "Anime"}])
+        res = self.auditor(arr).place_now("radarr", 7)   # no move limit on the hook path
+        self.assertEqual(res["moved"], ["Akira"])
+        self.assertIn(("/movie/editor", {"movieIds": [7], "rootFolderPath": "/media/Anime-Movie", "moveFiles": True}), arr.puts)
+        self.assertIn(("/movie/editor", {"movieIds": [7], "qualityProfileId": 7}), arr.puts)
+        self.assertFalse(any(8 in b.get("movieIds", []) for _, b in arr.puts))   # only the hooked title
+
+    def test_Hook_ignores_other_apps(self):
+        self.assertIsNone(self.auditor(FakeArr([], [])).place_now("readarr", 1))
+
+
+class TestWebHook(unittest.TestCase):
+    def test_POST_hook_hands_the_event_over(self):
+        import json as _j, threading as _t, urllib.request as _u
+        from arbiter import web
+        got, done = [], _t.Event()
+        httpd = web.serve(0, lambda: {}, lambda: [], lambda app, body: (got.append((app, body)), done.set()))
+        port = httpd.server_address[1]
+        req = _u.Request("http://127.0.0.1:%d/hook/radarr" % port, method="POST",
+                         data=_j.dumps({"eventType": "MovieAdded", "movie": {"id": 3}}).encode())
+        self.assertEqual(_u.urlopen(req, timeout=5).read(), b"ok")
+        done.wait(5)
+        httpd.shutdown()
+        httpd.server_close()
+        self.assertEqual(got, [("radarr", {"eventType": "MovieAdded", "movie": {"id": 3}})])
+
+
 if __name__ == "__main__":
     unittest.main()

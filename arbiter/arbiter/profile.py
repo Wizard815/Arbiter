@@ -62,6 +62,8 @@ DEFAULTS = {
         "roots": {"sonarr": {}, "radarr": {}},
         "tags": {"sonarr": {}, "radarr": {}},
         "overrides": {},
+        "profiles": {"sonarr": {}, "radarr": {}},   # class -> quality profile name, set when a title is moved
+        "hook": True,                               # POST /hook/<app> from Sonarr/Radarr checks a new title at once
     },
     "apps": {},
     "web": {"port": 8095},
