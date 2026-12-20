@@ -93,6 +93,14 @@ key_file = "/keys/readarr.xml"
 url = "http://192.168.20.5:5055"
 key_file = "/keys/seerr/settings.json"
 
+[apps.sabnzbd]                 # fast lane: Seerr-requested grabs jump to the top of SABnzbd
+url = "http://sabnzbdvpn:8080"
+key_file = "/keys/sabnzbd/sabnzbd.ini"
+
+[fastlane]
+enabled = true
+window_hours = 48              # a grab counts as "requested" for this long after the Seerr request
+
 [web]
 port = 8095
 

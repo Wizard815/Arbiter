@@ -9,7 +9,8 @@ import time
 
 from . import VERSION, governor, metrics, profile, state as state_mod, web
 from .audit import Auditor
-from .clients import Arr, Seerr, Unmanic, read_key
+from .clients import Arr, Sabnzbd, Seerr, Unmanic, read_key
+from .fastlane import FastLane
 from .redownload import Redownloader
 from .scanner import Scanner
 
@@ -34,12 +35,14 @@ class Arbiter:
         for name, conf in prof["apps"].items():
             try:
                 key = read_key(conf["key_file"])
-                self.apps[name] = Seerr(conf["url"], key) if name == "seerr" else Arr(name, conf["url"], key)
+                cls = {"seerr": Seerr, "sabnzbd": Sabnzbd}.get(name)
+                self.apps[name] = cls(conf["url"], key) if cls else Arr(name, conf["url"], key)
             except Exception as e:
                 log.warning("app %s not usable: %s", name, e)
         self.redownloader = Redownloader(prof, self.state, self.apps)
         self.scanner = Scanner(prof, self.state, self.unmanic, self.scan_gate, self.redownloader)
         self.auditor = Auditor(prof, self.state, self.apps)
+        self.fastlane = FastLane(prof["fastlane"], self.apps, self.state)
 
     def scan_gate(self):
         return not self.stop.is_set() and governor.scanning_allowed(self.m, self.lim)
@@ -132,6 +135,14 @@ class Arbiter:
         if ev == "Test":
             self.state.event("hook", "%s webhook test received" % app)
             return
+        if ev == "Grab":
+            try:
+                self.fastlane.on_grab(app, body)
+            except Exception as e:
+                log.warning("fast lane %s failed: %s", app, e)
+            return
+        if not (self.p["audit"]["enabled"] and self.p["audit"].get("hook", True)):
+            return
         if ev not in ("SeriesAdd", "MovieAdded") or not item or item.get("id") is None:
             return
         try:
@@ -163,7 +174,8 @@ class Arbiter:
         }
 
     def run(self):
-        hook = self.on_hook if self.p["audit"]["enabled"] and self.p["audit"].get("hook", True) else None
+        hook = self.on_hook if (self.p["audit"]["enabled"] and self.p["audit"].get("hook", True)) \
+            or self.fastlane.enabled() else None
         web.serve(self.p["web"]["port"], self.snapshot, self.state.open_findings, hook)
         threads = [threading.Thread(target=self.govern_loop, name="governor", daemon=True)]
         if self.p["scan"]["enabled"]:

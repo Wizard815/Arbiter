@@ -2,6 +2,7 @@
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -37,6 +38,11 @@ def read_key(path):
         text = f.read()
     if path.endswith(".json"):
         return json.loads(text)["main"]["apiKey"]
+    if path.endswith(".ini"):          # SABnzbd
+        m = re.search(r"^api_key\s*=\s*(\S+)", text, re.M)
+        if not m:
+            raise ValueError("no api_key in %s" % path)
+        return m.group(1)
     m = re.search(r"<ApiKey>([^<]+)</ApiKey>", text)
     if not m:
         raise ValueError("no <ApiKey> in %s" % path)
@@ -131,3 +137,18 @@ class Seerr:
 
     def get(self, path):
         return _call("GET", self.base + path, headers=self.h)
+
+
+class Sabnzbd:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/api"
+        self.key = key
+
+    def api(self, **params):
+        params.update(output="json", apikey=self.key)
+        return _call("GET", self.base + "?" + urllib.parse.urlencode(params))
+
+    def bump(self, nzo_id):
+        """High priority and the top of the queue."""
+        self.api(mode="queue", name="priority", value=nzo_id, value2=1)
+        self.api(mode="switch", value=nzo_id, value2=0)

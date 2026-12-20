@@ -310,5 +310,60 @@ class TestWebHook(unittest.TestCase):
         self.assertEqual(got, [("radarr", {"eventType": "MovieAdded", "movie": {"id": 3}})])
 
 
+class TestFastLane(unittest.TestCase):
+    def lane(self, reqs):
+        import tempfile, time as _time
+        from arbiter.fastlane import FastLane
+        from arbiter.state import State
+        bumped = []
+
+        class Sab:
+            def bump(self, nzo):
+                bumped.append(nzo)
+
+        class Seerr:
+            def get(self, path):
+                return {"results": reqs}
+        now = _time.strftime("%Y-%m-%dT%H:%M:%S.000Z", _time.gmtime())
+        for r in reqs:
+            r.setdefault("createdAt", now)
+        return FastLane({"enabled": True, "window_hours": 48}, {"sabnzbd": Sab(), "seerr": Seerr()},
+                        State(tempfile.mkdtemp())), bumped
+
+    def grab(self, app, item_id, nzo="SABnzbd_nzo_abc"):
+        key = "series" if app == "sonarr" else "movie"
+        return {"eventType": "Grab", key: {"id": item_id, "title": "X"}, "downloadId": nzo,
+                "downloadClientType": "SABnzbd"}
+
+    def test_Requested_title_goes_to_the_top(self):
+        lane, bumped = self.lane([{"type": "movie", "media": {"externalServiceId": 42}}])
+        self.assertTrue(lane.on_grab("radarr", self.grab("radarr", 42)))
+        self.assertEqual(bumped, ["SABnzbd_nzo_abc"])
+
+    def test_Backlog_grab_is_left_alone(self):
+        lane, bumped = self.lane([{"type": "movie", "media": {"externalServiceId": 42}},
+                                  {"type": "tv", "media": {"externalServiceId": 7}}])
+        self.assertFalse(lane.on_grab("radarr", self.grab("radarr", 7)))     # 7 is a show, not this movie
+        self.assertFalse(lane.on_grab("sonarr", self.grab("sonarr", 8)))
+        self.assertEqual(bumped, [])
+
+    def test_Old_request_does_not_count(self):
+        lane, bumped = self.lane([{"type": "tv", "media": {"externalServiceId": 7},
+                                   "createdAt": "2026-01-01T00:00:00.000Z"}])
+        self.assertFalse(lane.on_grab("sonarr", self.grab("sonarr", 7)))
+
+    def test_Non_SAB_grab_is_ignored(self):
+        lane, bumped = self.lane([{"type": "tv", "media": {"externalServiceId": 7}}])
+        self.assertIsNone(lane.on_grab("sonarr", self.grab("sonarr", 7, nzo="ABCDEF123")))
+
+    def test_SAB_key_from_ini(self):
+        import tempfile, os as _os
+        from arbiter.clients import read_key
+        d = tempfile.mkdtemp()
+        p = _os.path.join(d, "sabnzbd.ini")
+        open(p, "w").write("[misc]\nnzb_key = nope\napi_key = abc123\n")
+        self.assertEqual(read_key(p), "abc123")
+
+
 if __name__ == "__main__":
     unittest.main()

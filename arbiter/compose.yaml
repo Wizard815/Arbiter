@@ -41,6 +41,7 @@ services:
       # bind mount pointing at the old, deleted file (Stale file handle), so
       # mount its folder instead
       - /mnt/user/appdata/seerr:/keys/seerr:ro
+      - /mnt/user/appdata/binhex-sabnzbdvpn:/keys/sabnzbd:ro   # sabnzbd.ini, for the fast lane
 networks:
   plexnet:
     external: true
