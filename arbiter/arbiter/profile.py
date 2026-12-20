@@ -65,7 +65,7 @@ DEFAULTS = {
         "profiles": {"sonarr": {}, "radarr": {}},   # class -> quality profile name, set when a title is moved
         "hook": True,                               # POST /hook/<app> from Sonarr/Radarr checks a new title at once
     },
-    "fastlane": {"enabled": True, "window_hours": 48},
+    "fastlane": {"enabled": True, "window_hours": 48, "first_episodes": 3},
     "apps": {},
     "web": {"port": 8095},
     "data_dir": "/config",

@@ -356,6 +356,31 @@ class TestFastLane(unittest.TestCase):
         lane, bumped = self.lane([{"type": "tv", "media": {"externalServiceId": 7}}])
         self.assertIsNone(lane.on_grab("sonarr", self.grab("sonarr", 7, nzo="ABCDEF123")))
 
+    def test_New_requested_series_searches_its_first_episodes_now(self):
+        lane, _ = self.lane([{"type": "tv", "media": {"externalServiceId": 7}}])
+        posted = []
+
+        class Sonarr:
+            def get(self, path):
+                ep = lambda i, s, e, has=False, mon=True, air="2020-01-01T00:00:00Z": {
+                    "id": i, "seasonNumber": s, "episodeNumber": e, "hasFile": has, "monitored": mon, "airDateUtc": air}
+                return [ep(1, 0, 1), ep(2, 1, 1, has=True), ep(3, 1, 2), ep(4, 1, 3, mon=False), ep(5, 1, 4),
+                        ep(6, 2, 1), ep(7, 2, 2), ep(8, 2, 3, air="2999-01-01T00:00:00Z")]
+
+            def post(self, path, body):
+                posted.append((path, body))
+        lane.apps["sonarr"] = Sonarr()
+        self.assertEqual(lane.first_episodes(7, wait_seconds=1), [3, 5, 6])
+        self.assertEqual(posted, [("/command", {"name": "EpisodeSearch", "episodeIds": [3, 5, 6]})])
+        self.assertFalse(lane.first_episodes(99, wait_seconds=1))     # not requested: left to Sonarr
+
+    def test_Request_matched_by_TVDB_id_before_Seerr_knows_the_Sonarr_id(self):
+        from arbiter.fastlane import requested
+        reqs = [{"type": "tv", "media": {"externalServiceId": None, "tvdbId": 85249},
+                 "createdAt": "2999-01-01T00:00:00.000Z"}]
+        self.assertTrue(requested(reqs, "sonarr", {"id": 160, "tvdbId": 85249}, 0))
+        self.assertFalse(requested(reqs, "sonarr", {"id": 160, "tvdbId": 1}, 0))
+
     def test_SAB_key_from_ini(self):
         import tempfile, os as _os
         from arbiter.clients import read_key

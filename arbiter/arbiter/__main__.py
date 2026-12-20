@@ -128,6 +128,12 @@ class Arbiter:
             self.auditor.run_once()
             self.stop.wait(float(self.p["audit"]["interval_hours"]) * 3600)
 
+    def _first_episodes(self, series):
+        try:
+            self.fastlane.first_episodes(series)
+        except Exception as e:
+            log.warning("fast lane first episodes %s failed: %s", series.get("id"), e)
+
     def on_hook(self, app, body):
         """Sonarr SeriesAdd / Radarr MovieAdded: place the new title now."""
         ev = body.get("eventType")
@@ -141,6 +147,9 @@ class Arbiter:
             except Exception as e:
                 log.warning("fast lane %s failed: %s", app, e)
             return
+        if ev == "SeriesAdd" and item and item.get("id") is not None:
+            # in its own thread: it waits for Sonarr to load the episodes
+            threading.Thread(target=self._first_episodes, args=(item,), daemon=True, name="fastlane").start()
         if not (self.p["audit"]["enabled"] and self.p["audit"].get("hook", True)):
             return
         if ev not in ("SeriesAdd", "MovieAdded") or not item or item.get("id") is None:
