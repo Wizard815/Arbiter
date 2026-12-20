@@ -37,7 +37,10 @@ services:
       - /mnt/user/appdata/binhex-sonarr/config.xml:/keys/sonarr.xml:ro
       - /mnt/user/appdata/binhex-radarr/config.xml:/keys/radarr.xml:ro
       - /mnt/user/appdata/binhex-readarr/config.xml:/keys/readarr.xml:ro
-      - /mnt/user/appdata/seerr/settings.json:/keys/seerr.json:ro
+      # Seerr replaces settings.json on every save, which leaves a single-file
+      # bind mount pointing at the old, deleted file (Stale file handle), so
+      # mount its folder instead
+      - /mnt/user/appdata/seerr:/keys/seerr:ro
 networks:
   plexnet:
     external: true

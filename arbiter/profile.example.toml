@@ -91,7 +91,7 @@ key_file = "/keys/readarr.xml"
 
 [apps.seerr]
 url = "http://192.168.20.5:5055"
-key_file = "/keys/seerr.json"
+key_file = "/keys/seerr/settings.json"
 
 [web]
 port = 8095
