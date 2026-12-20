@@ -33,6 +33,7 @@ DEFAULTS = {
         "deep_checks_per_day": 20,
         "start_delay_seconds": 30,
         "recheck_after_repair_hours": 2,
+        "repair_retries": 2,      # a repair that never ran or failed is queued again this often
     },
     "transcode": {
         "enabled": False,
@@ -66,6 +67,7 @@ DEFAULTS = {
         "hook": True,                               # POST /hook/<app> from Sonarr/Radarr checks a new title at once
     },
     "fastlane": {"enabled": True, "window_hours": 48, "first_episodes": 3},
+    "sabclean": {"enabled": False, "roots": [], "min_age_hours": 24, "interval_hours": 24},
     "apps": {},
     "web": {"port": 8095},
     "data_dir": "/config",

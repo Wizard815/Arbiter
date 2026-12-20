@@ -57,6 +57,7 @@ class Settings(PluginSettings):
         "video_encoder":       "match",
         "video_crf":           18,
         "video_preset":        "medium",
+        "encode_hwaccel":      "nvenc",
         "audio_encoder":       "match",
         "output_container":    "keep",
         "extensions":          "mkv,mp4,m4v,avi,mov,ts,m2ts,mts,wmv,webm,mpg,mpeg,flv,divx,ogm",
@@ -132,6 +133,14 @@ class Settings(PluginSettings):
                     {"value": "match", "label": "Match the source (H.264 to x264, HEVC to x265)"},
                     {"value": "libx264", "label": "x264"},
                     {"value": "libx265", "label": "x265"},
+                ],
+            },
+            "encode_hwaccel": {
+                "label":          "Re-encode video on",
+                "input_type":     "select",
+                "select_options": [
+                    {"value": "nvenc", "label": "NVIDIA GPU (NVENC), the CPU if the GPU fails"},
+                    {"value": "none", "label": "CPU only"},
                 ],
             },
             "video_crf": {
@@ -212,6 +221,7 @@ def _cfg(settings, check):
         "video_encoder":       get("video_encoder") or "match",
         "video_crf":           int(get("video_crf") or 18),
         "video_preset":        get("video_preset") or "medium",
+        "video_hwaccel":       get("encode_hwaccel") or "nvenc",
         "audio_encoder":       get("audio_encoder") or "match",
     })
     return cfg

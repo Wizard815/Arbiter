@@ -102,6 +102,11 @@ enabled = true
 window_hours = 48              # a grab counts as "requested" for this long after the Seerr request
 first_episodes = 3             # new requested series: search these first missing episodes at once
 
+[sabclean]                     # daily: delete downloads SAB or Sonarr/Radarr marked failed
+enabled = true
+roots = ["/sab-done"]          # SAB's completed folder; each category folder inside is looked at
+min_age_hours = 24
+
 [web]
 port = 8095
 

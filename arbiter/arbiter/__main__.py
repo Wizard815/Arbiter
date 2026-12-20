@@ -11,6 +11,7 @@ from . import VERSION, governor, metrics, profile, state as state_mod, web
 from .audit import Auditor
 from .clients import Arr, Sabnzbd, Seerr, Unmanic, read_key
 from .fastlane import FastLane
+from .sabclean import SabClean
 from .redownload import Redownloader
 from .scanner import Scanner
 
@@ -43,6 +44,7 @@ class Arbiter:
         self.scanner = Scanner(prof, self.state, self.unmanic, self.scan_gate, self.redownloader)
         self.auditor = Auditor(prof, self.state, self.apps)
         self.fastlane = FastLane(prof["fastlane"], self.apps, self.state)
+        self.sabclean = SabClean(prof["sabclean"], self.apps.get("sabnzbd"), self.apps, self.state)
 
     def scan_gate(self):
         return not self.stop.is_set() and governor.scanning_allowed(self.m, self.lim)
@@ -128,6 +130,15 @@ class Arbiter:
             self.auditor.run_once()
             self.stop.wait(float(self.p["audit"]["interval_hours"]) * 3600)
 
+    def sabclean_loop(self):
+        self.stop.wait(300)
+        while not self.stop.is_set():
+            try:
+                self.sabclean.run_once()
+            except Exception as e:
+                log.warning("SAB clean-up failed: %s", e)
+            self.stop.wait(float(self.p["sabclean"].get("interval_hours", 24)) * 3600)
+
     def _first_episodes(self, series):
         try:
             self.fastlane.first_episodes(series)
@@ -191,6 +202,8 @@ class Arbiter:
             threads.append(threading.Thread(target=self.scanner.run, name="scanner", daemon=True))
         if self.p["audit"]["enabled"]:
             threads.append(threading.Thread(target=self.audit_loop, name="audit", daemon=True))
+        if self.sabclean.enabled():
+            threads.append(threading.Thread(target=self.sabclean_loop, name="sabclean", daemon=True))
         for t in threads:
             t.start()
         self.state.event("start", "Arbiter %s started with profile %s" % (VERSION, self.p["name"]))

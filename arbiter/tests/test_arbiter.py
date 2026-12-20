@@ -1,5 +1,6 @@
 """python3 -m unittest discover -s tests -v   (from the arbiter/ folder)"""
 import os
+import time
 import sys
 import unittest
 
@@ -217,6 +218,40 @@ class TranscodeTests(unittest.TestCase):
                                       {"codec_type": "video", "codec_name": "h264"}]), "h264")
 
 
+class TestRepairRetry(unittest.TestCase):
+    def test_Dropped_or_failed_repair_is_queued_again_then_given_up(self):
+        import tempfile
+        from arbiter import profile as profmod
+        from arbiter.scanner import Scanner
+        from arbiter.state import State
+        d = tempfile.mkdtemp()
+        st = State(d)
+        path = os.path.join(d, "x.mkv")
+        open(path, "w").close()
+        s = os.stat(path)
+        st.record_file(path, s.st_size, int(s.st_mtime), "damaged", "timestamps")
+        st.q("UPDATE files SET checked_at=?, queued_at=? WHERE path=?", (time.time() - 9000, time.time() - 8000, path))
+
+        class U:
+            result = None
+            def busy_with(self, p):
+                return False
+            def last_task(self, p, since):
+                return self.result
+        u = U()
+        sc = Scanner(profmod._merge(profmod.copy.deepcopy(profmod.DEFAULTS), {}), st, u, lambda: True)
+        self.assertIsNone(sc.due(path))                       # never ran: queued again
+        self.assertIsNone(st.file_row(path)[5])
+        for _ in range(2):                                   # fails twice more: then judged
+            st.q("UPDATE files SET queued_at=? WHERE path=?", (time.time() - 8000, path))
+            u.result = False
+            r = sc.due(path)
+        self.assertIsNotNone(r)
+        st.q("UPDATE files SET queued_at=?, repair_tries=0 WHERE path=?", (time.time() - 8000, path))
+        u.result = True                                       # ran fine: look at the file again
+        self.assertIsNotNone(sc.due(path))
+
+
 class TestStateAndClient(unittest.TestCase):
     def test_Governor_pauses_survive_a_restart(self):
         import tempfile
@@ -388,6 +423,31 @@ class TestFastLane(unittest.TestCase):
         p = _os.path.join(d, "sabnzbd.ini")
         open(p, "w").write("[misc]\nnzb_key = nope\napi_key = abc123\n")
         self.assertEqual(read_key(p), "abc123")
+
+
+
+class SabCleanTest(unittest.TestCase):
+    def test_Only_old_failed_downloads_are_removed(self):
+        import tempfile
+        from arbiter.sabclean import SabClean
+        root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(root, "anime-shows", "Bad.Release"))
+        os.makedirs(os.path.join(root, "anime-shows", "Good.Release"))
+        os.makedirs(os.path.join(root, "anime-shows", "Bad.But.New"))
+        old = time.time() - 3 * 86400
+        for n in ("Bad.Release", "Good.Release"):
+            os.utime(os.path.join(root, "anime-shows", n), (old, old))
+
+        class Sab:
+            def api(self, **kw):
+                return {"history": {"slots": [{"name": "Bad.Release"}, {"name": "Bad.But.New"}]}}
+
+        class St:
+            def event(self, *a):
+                pass
+        removed = SabClean({"enabled": True, "roots": [root]}, Sab(), {}, St()).run_once()
+        self.assertEqual([os.path.basename(p) for p in removed], ["Bad.Release"])
+        self.assertTrue(os.path.isdir(os.path.join(root, "anime-shows", "Good.Release")))
 
 
 if __name__ == "__main__":

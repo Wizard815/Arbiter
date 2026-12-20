@@ -25,6 +25,8 @@ services:
       # `git pull` an update is just `docker restart arbiter`. Rebuild only when
       # the Dockerfile itself (Python, ffmpeg) changes.
       - ./arbiter:/app/arbiter:ro
+      # SABnzbd's completed folder, writable: the daily clean-up of failed downloads
+      - /mnt/user/OnePiece/MediaPlundered/Prep-Work/SABNZB/done:/sab-done
       - ../media_doctor/lib/doctor.py:/app/doctor.py:ro
       # the same library paths Unmanic sees, read only
       - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Show:/library/anime-show:ro

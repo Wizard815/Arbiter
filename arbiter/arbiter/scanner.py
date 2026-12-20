@@ -96,10 +96,32 @@ class Scanner:
         queued_at = row[5]
         if (status == "damaged" and queued_at and (checked_at or 0) < queued_at
                 and time.time() - queued_at > self.retry_after and not self._unmanic_busy(path)):
+            if self._requeue_repair(path, queued_at):
+                return None
             return st  # Media Doctor had its turn and left the file as it was: look again
         if time.time() - (checked_at or 0) > self.p["recheck_days"] * 86400:
             return st
         return None
+
+    def _requeue_repair(self, path, queued_at):
+        """The repair never ran (Unmanic dropped its queue on a restart) or
+        failed (stopped, out of memory): queue it again instead of judging
+        the file. Up to `repair_retries` times, then the file is checked as
+        it is and goes on to a redownload if still damaged."""
+        try:
+            result = self.unmanic.last_task(path, queued_at)
+        except Exception:
+            return True   # cannot tell yet: ask again next pass
+        if result is True:
+            return False
+        tries = (self.state.q("SELECT repair_tries FROM files WHERE path=?", (path,), one=True) or [0])[0] or 0
+        if tries >= int(self.p.get("repair_retries", 2)):
+            return False
+        why = "never ran" if result is None else "failed"
+        self.state.q("UPDATE files SET queued_at=NULL, repair_tries=? WHERE path=?", (tries + 1, path))
+        self.state.event("queue", "repair %s, queuing again (try %d): %s" % (why, tries + 2, path))
+        log.info("repair of %s %s, queuing it again", path, why)
+        return True
 
     def _unmanic_busy(self, path):
         try:
@@ -140,6 +162,7 @@ class Scanner:
             else:
                 self.state.q("UPDATE findings SET resolved_at=? WHERE key=? AND resolved_at IS NULL",
                              (time.time(), "file:" + path))
+                self.state.q("UPDATE files SET repair_tries=NULL, queued_at=NULL WHERE path=?", (path,))
         except Exception as e:  # never let one file stop the pass
             log.warning("could not check %s: %s", path, e)
             self.state.record_file(path, st.st_size, int(st.st_mtime), "error", str(e))

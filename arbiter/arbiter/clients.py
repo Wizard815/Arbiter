@@ -104,6 +104,18 @@ class Unmanic:
         return any(t.get("abspath") == path or os.path.basename(t.get("abspath", "")) == name
                    for t in r.get("results", []))
 
+    def last_task(self, path, since):
+        """Unmanic's newest finished task for this file since `since`:
+        True (worked), False (failed) or None (no such task: it was dropped)."""
+        import os
+        name = os.path.basename(path)
+        r = self.post("/history/tasks", {"start": 0, "length": 20, "search_value": name})
+        done = [t for t in r.get("results", [])
+                if t.get("task_label") == name and (t.get("finish_time") or 0) >= since]
+        if not done:
+            return None
+        return bool(max(done, key=lambda t: t["finish_time"]).get("task_success"))
+
     def queue(self, path, library_id):
         return self.post("/pending/create", {"path": path, "library_id": library_id})
 
