@@ -55,6 +55,28 @@ class TestGovernor(unittest.TestCase):
         self.assertFalse(governor.scanning_allowed({"cpu": 55, "gpu": 0, "vram": 0}, LIM))
         self.assertTrue(governor.scanning_allowed({"cpu": 30, "gpu": None, "vram": None}, LIM))
 
+    def test_Failed_terminate_keeps_the_worker_and_resumes_it_when_calm(self):
+        st = governor.GovState(paused={"Default-0"})
+        ws = [w(0, paused=True, start=5)]
+        hot = {"cpu": 10, "gpu": 5, "vram": 80}
+        governor.decide(0, hot, ws, 1, st, LIM)
+        self.assertEqual(governor.decide(200, hot, ws, 1, st, LIM), [("terminate", "Default-0")])
+        self.assertIn("Default-0", st.paused)        # the call may fail: still ours
+        calm = {"cpu": 10, "gpu": 5, "vram": 10}
+        governor.decide(300, calm, ws, 1, st, LIM)
+        self.assertEqual(governor.decide(400, calm, ws, 1, st, LIM), [("resume", "Default-0")])
+
+    def test_Failed_resume_is_tried_again(self):
+        st = governor.GovState(paused={"Default-0"})
+        ws = [w(0, paused=True)]
+        calm = {"cpu": 10, "gpu": 0, "vram": 0}
+        governor.decide(0, calm, ws, 1, st, LIM)
+        self.assertEqual(governor.decide(61, calm, ws, 1, st, LIM), [("resume", "Default-0")])
+        self.assertEqual(governor.decide(122, calm, ws, 1, st, LIM), [("resume", "Default-0")])
+        ws[0]["paused"] = False                       # Unmanic shows it running again
+        governor.decide(183, calm, ws, 1, st, LIM)
+        self.assertNotIn("Default-0", st.paused)
+
     def test_Pauses_made_by_hand_are_left_alone(self):
         st = governor.GovState()
         ws = [w(0, paused=True)]
@@ -193,6 +215,29 @@ class TranscodeTests(unittest.TestCase):
         self.assertEqual(video_codec([{"codec_type": "video", "codec_name": "mjpeg",
                                        "disposition": {"attached_pic": 1}},
                                       {"codec_type": "video", "codec_name": "h264"}]), "h264")
+
+
+class TestStateAndClient(unittest.TestCase):
+    def test_Governor_pauses_survive_a_restart(self):
+        import tempfile
+        from arbiter.state import State
+        d = tempfile.mkdtemp()
+        State(d).set_gov_paused({"Default-1", "Default-3"})
+        self.assertEqual(State(d).gov_paused(), {"Default-1", "Default-3"})
+        State(d).set_gov_paused(set())
+        self.assertEqual(State(d).gov_paused(), set())
+
+    def test_Terminate_uses_DELETE(self):
+        from arbiter import clients
+        seen = []
+        orig = clients._call
+        clients._call = lambda method, url, body=None, **k: seen.append((method, url, body)) or {}
+        try:
+            clients.Unmanic("http://u:8888").terminate("Default-2")
+        finally:
+            clients._call = orig
+        self.assertEqual(seen, [("DELETE", "http://u:8888/unmanic/api/v2/workers/worker/terminate",
+                                 {"worker_id": "Default-2"})])
 
 if __name__ == "__main__":
     unittest.main()
