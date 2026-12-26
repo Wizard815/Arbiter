@@ -28,7 +28,7 @@ class State:
             c.executescript(SCHEMA)
             have = {r[1] for r in c.execute("PRAGMA table_info(files)")}
             for col, typ in (("vcodec", "TEXT"), ("transcode_at", "REAL"), ("dv", "INTEGER"),
-                             ("tracks", "TEXT"), ("tracks_at", "REAL")):
+                             ("tracks", "TEXT"), ("tracks_at", "REAL"), ("repair_tries", "INTEGER")):
                 if col not in have:
                     c.execute("ALTER TABLE files ADD COLUMN %s %s" % (col, typ))
 

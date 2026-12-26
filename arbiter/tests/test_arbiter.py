@@ -1,5 +1,6 @@
 """python3 -m unittest discover -s tests -v   (from the arbiter/ folder)"""
 import os
+import time
 import sys
 import unittest
 
@@ -217,6 +218,40 @@ class TranscodeTests(unittest.TestCase):
                                       {"codec_type": "video", "codec_name": "h264"}]), "h264")
 
 
+class TestRepairRetry(unittest.TestCase):
+    def test_Dropped_or_failed_repair_is_queued_again_then_given_up(self):
+        import tempfile
+        from arbiter import profile as profmod
+        from arbiter.scanner import Scanner
+        from arbiter.state import State
+        d = tempfile.mkdtemp()
+        st = State(d)
+        path = os.path.join(d, "x.mkv")
+        open(path, "w").close()
+        s = os.stat(path)
+        st.record_file(path, s.st_size, int(s.st_mtime), "damaged", "timestamps")
+        st.q("UPDATE files SET checked_at=?, queued_at=? WHERE path=?", (time.time() - 9000, time.time() - 8000, path))
+
+        class U:
+            result = None
+            def busy_with(self, p):
+                return False
+            def last_task(self, p, since):
+                return self.result
+        u = U()
+        sc = Scanner(profmod._merge(profmod.copy.deepcopy(profmod.DEFAULTS), {}), st, u, lambda: True)
+        self.assertIsNone(sc.due(path))                       # never ran: queued again
+        self.assertIsNone(st.file_row(path)[5])
+        for _ in range(2):                                   # fails twice more: then judged
+            st.q("UPDATE files SET queued_at=? WHERE path=?", (time.time() - 8000, path))
+            u.result = False
+            r = sc.due(path)
+        self.assertIsNotNone(r)
+        st.q("UPDATE files SET queued_at=?, repair_tries=0 WHERE path=?", (time.time() - 8000, path))
+        u.result = True                                       # ran fine: look at the file again
+        self.assertIsNotNone(sc.due(path))
+
+
 class TestStateAndClient(unittest.TestCase):
     def test_Governor_pauses_survive_a_restart(self):
         import tempfile
@@ -238,6 +273,182 @@ class TestStateAndClient(unittest.TestCase):
             clients._call = orig
         self.assertEqual(seen, [("DELETE", "http://u:8888/unmanic/api/v2/workers/worker/terminate",
                                  {"worker_id": "Default-2"})])
+
+
+class FakeArr:
+    def __init__(self, items, profiles):
+        self.items = {i["id"]: i for i in items}
+        self.profiles = profiles
+        self.puts = []
+
+    def get(self, path):
+        if path == "/tag":
+            return [{"id": 1, "label": "anime"}, {"id": 4, "label": "cartoon"}]
+        if path == "/qualityprofile":
+            return self.profiles
+        if path == "/autotagging":
+            return []
+        if path.startswith("/movie/"):
+            return self.items[int(path.rsplit("/", 1)[1])]
+        if path == "/movie":
+            return list(self.items.values())
+        raise AssertionError(path)
+
+    def put(self, path, body):
+        self.puts.append((path, body))
+
+
+class TestHookPlacement(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from arbiter.state import State
+        self.state = State(tempfile.mkdtemp())
+
+    def auditor(self, arr):
+        from arbiter.audit import Auditor
+        prof = {"audit": {"action": "fix", "max_moves_per_run": 0,
+                          "roots": {"radarr": {"anime": "/media/Anime-Movie", "cartoon": "/media/Cartoon-Movie",
+                                               "live": "/media/Movie"}, "sonarr": {}},
+                          "tags": {"radarr": {"cartoon": "cartoon"}}, "overrides": {},
+                          "profiles": {"radarr": {"anime": "Anime"}}}}
+        return Auditor(prof, self.state, {"radarr": arr})
+
+    def test_Hook_moves_one_new_title_and_sets_its_profile(self):
+        akira = {"id": 7, "title": "Akira", "year": 1988, "path": "/media/Movie/Akira (1988)",
+                 "genres": ["Animation"], "originalLanguage": {"name": "Japanese"}, "tags": [], "qualityProfileId": 1}
+        other = {"id": 8, "title": "Shrek", "year": 2001, "path": "/media/Movie/Shrek (2001)",
+                 "genres": ["Animation"], "originalLanguage": {"name": "English"}, "tags": [], "qualityProfileId": 1}
+        arr = FakeArr([akira, other], [{"id": 1, "name": "Any"}, {"id": 7, "name": "Anime"}])
+        res = self.auditor(arr).place_now("radarr", 7)   # no move limit on the hook path
+        self.assertEqual(res["moved"], ["Akira"])
+        self.assertIn(("/movie/editor", {"movieIds": [7], "rootFolderPath": "/media/Anime-Movie", "moveFiles": True}), arr.puts)
+        self.assertIn(("/movie/editor", {"movieIds": [7], "qualityProfileId": 7}), arr.puts)
+        self.assertFalse(any(8 in b.get("movieIds", []) for _, b in arr.puts))   # only the hooked title
+
+    def test_Hook_ignores_other_apps(self):
+        self.assertIsNone(self.auditor(FakeArr([], [])).place_now("readarr", 1))
+
+
+class TestWebHook(unittest.TestCase):
+    def test_POST_hook_hands_the_event_over(self):
+        import json as _j, threading as _t, urllib.request as _u
+        from arbiter import web
+        got, done = [], _t.Event()
+        httpd = web.serve(0, lambda: {}, lambda: [], lambda app, body: (got.append((app, body)), done.set()))
+        port = httpd.server_address[1]
+        req = _u.Request("http://127.0.0.1:%d/hook/radarr" % port, method="POST",
+                         data=_j.dumps({"eventType": "MovieAdded", "movie": {"id": 3}}).encode())
+        self.assertEqual(_u.urlopen(req, timeout=5).read(), b"ok")
+        done.wait(5)
+        httpd.shutdown()
+        httpd.server_close()
+        self.assertEqual(got, [("radarr", {"eventType": "MovieAdded", "movie": {"id": 3}})])
+
+
+class TestFastLane(unittest.TestCase):
+    def lane(self, reqs):
+        import tempfile, time as _time
+        from arbiter.fastlane import FastLane
+        from arbiter.state import State
+        bumped = []
+
+        class Sab:
+            def bump(self, nzo):
+                bumped.append(nzo)
+
+        class Seerr:
+            def get(self, path):
+                return {"results": reqs}
+        now = _time.strftime("%Y-%m-%dT%H:%M:%S.000Z", _time.gmtime())
+        for r in reqs:
+            r.setdefault("createdAt", now)
+        return FastLane({"enabled": True, "window_hours": 48}, {"sabnzbd": Sab(), "seerr": Seerr()},
+                        State(tempfile.mkdtemp())), bumped
+
+    def grab(self, app, item_id, nzo="SABnzbd_nzo_abc"):
+        key = "series" if app == "sonarr" else "movie"
+        return {"eventType": "Grab", key: {"id": item_id, "title": "X"}, "downloadId": nzo,
+                "downloadClientType": "SABnzbd"}
+
+    def test_Requested_title_goes_to_the_top(self):
+        lane, bumped = self.lane([{"type": "movie", "media": {"externalServiceId": 42}}])
+        self.assertTrue(lane.on_grab("radarr", self.grab("radarr", 42)))
+        self.assertEqual(bumped, ["SABnzbd_nzo_abc"])
+
+    def test_Backlog_grab_is_left_alone(self):
+        lane, bumped = self.lane([{"type": "movie", "media": {"externalServiceId": 42}},
+                                  {"type": "tv", "media": {"externalServiceId": 7}}])
+        self.assertFalse(lane.on_grab("radarr", self.grab("radarr", 7)))     # 7 is a show, not this movie
+        self.assertFalse(lane.on_grab("sonarr", self.grab("sonarr", 8)))
+        self.assertEqual(bumped, [])
+
+    def test_Old_request_does_not_count(self):
+        lane, bumped = self.lane([{"type": "tv", "media": {"externalServiceId": 7},
+                                   "createdAt": "2026-01-01T00:00:00.000Z"}])
+        self.assertFalse(lane.on_grab("sonarr", self.grab("sonarr", 7)))
+
+    def test_Non_SAB_grab_is_ignored(self):
+        lane, bumped = self.lane([{"type": "tv", "media": {"externalServiceId": 7}}])
+        self.assertIsNone(lane.on_grab("sonarr", self.grab("sonarr", 7, nzo="ABCDEF123")))
+
+    def test_New_requested_series_searches_its_first_episodes_now(self):
+        lane, _ = self.lane([{"type": "tv", "media": {"externalServiceId": 7}}])
+        posted = []
+
+        class Sonarr:
+            def get(self, path):
+                ep = lambda i, s, e, has=False, mon=True, air="2020-01-01T00:00:00Z": {
+                    "id": i, "seasonNumber": s, "episodeNumber": e, "hasFile": has, "monitored": mon, "airDateUtc": air}
+                return [ep(1, 0, 1), ep(2, 1, 1, has=True), ep(3, 1, 2), ep(4, 1, 3, mon=False), ep(5, 1, 4),
+                        ep(6, 2, 1), ep(7, 2, 2), ep(8, 2, 3, air="2999-01-01T00:00:00Z")]
+
+            def post(self, path, body):
+                posted.append((path, body))
+        lane.apps["sonarr"] = Sonarr()
+        self.assertEqual(lane.first_episodes(7, wait_seconds=1), [3, 5, 6])
+        self.assertEqual(posted, [("/command", {"name": "EpisodeSearch", "episodeIds": [3, 5, 6]})])
+        self.assertFalse(lane.first_episodes(99, wait_seconds=1))     # not requested: left to Sonarr
+
+    def test_Request_matched_by_TVDB_id_before_Seerr_knows_the_Sonarr_id(self):
+        from arbiter.fastlane import requested
+        reqs = [{"type": "tv", "media": {"externalServiceId": None, "tvdbId": 85249},
+                 "createdAt": "2999-01-01T00:00:00.000Z"}]
+        self.assertTrue(requested(reqs, "sonarr", {"id": 160, "tvdbId": 85249}, 0))
+        self.assertFalse(requested(reqs, "sonarr", {"id": 160, "tvdbId": 1}, 0))
+
+    def test_SAB_key_from_ini(self):
+        import tempfile, os as _os
+        from arbiter.clients import read_key
+        d = tempfile.mkdtemp()
+        p = _os.path.join(d, "sabnzbd.ini")
+        open(p, "w").write("[misc]\nnzb_key = nope\napi_key = abc123\n")
+        self.assertEqual(read_key(p), "abc123")
+
+
+
+class SabCleanTest(unittest.TestCase):
+    def test_Only_old_failed_downloads_are_removed(self):
+        import tempfile
+        from arbiter.sabclean import SabClean
+        root = tempfile.mkdtemp()
+        os.makedirs(os.path.join(root, "anime-shows", "Bad.Release"))
+        os.makedirs(os.path.join(root, "anime-shows", "Good.Release"))
+        os.makedirs(os.path.join(root, "anime-shows", "Bad.But.New"))
+        old = time.time() - 3 * 86400
+        for n in ("Bad.Release", "Good.Release"):
+            os.utime(os.path.join(root, "anime-shows", n), (old, old))
+
+        class Sab:
+            def api(self, **kw):
+                return {"history": {"slots": [{"name": "Bad.Release"}, {"name": "Bad.But.New"}]}}
+
+        class St:
+            def event(self, *a):
+                pass
+        removed = SabClean({"enabled": True, "roots": [root]}, Sab(), {}, St()).run_once()
+        self.assertEqual([os.path.basename(p) for p in removed], ["Bad.Release"])
+        self.assertTrue(os.path.isdir(os.path.join(root, "anime-shows", "Good.Release")))
+
 
 if __name__ == "__main__":
     unittest.main()

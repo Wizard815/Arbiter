@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 
 DEFAULTS = {
     "ffmpeg": "ffmpeg",
@@ -53,6 +53,7 @@ DEFAULTS = {
     "video_encoder": "match",     # match | libx264 | libx265
     "video_crf": 18,
     "video_preset": "medium",
+    "video_hwaccel": "none",      # none | nvenc (NVIDIA encode, the CPU as backup)
     "audio_encoder": "match",     # match | aac | ac3 | flac
     "output_container": "keep",   # keep | mkv (the plugin picks the out path)
     "verify": True,
@@ -735,12 +736,23 @@ def stream_counts(findings):
     return per
 
 
+NVENC = {"libx264": "h264_nvenc", "libx265": "hevc_nvenc"}
+
+
 def video_codec_args(s, out_idx, cfg, have):
     enc = cfg["video_encoder"]
     if enc == "match":
         enc = VIDEO_MATCH.get(s.get("codec_name"), "libx264")
     if have and enc not in have:
         enc = "libx264" if "libx264" in have else "mpeg4"
+    gpu = NVENC.get(enc) if cfg.get("video_hwaccel") == "nvenc" else None
+    if gpu and (not have or gpu in have):
+        # constant quality on the GPU, about the same look as the CPU's CRF
+        args = ["-c:%d" % out_idx, gpu, "-preset:%d" % out_idx, "p5", "-rc:%d" % out_idx, "vbr",
+                "-cq:%d" % out_idx, str(cfg["video_crf"] + 1), "-b:%d" % out_idx, "0"]
+        ten = TEN_BIT.search(s.get("pix_fmt") or "") and gpu == "hevc_nvenc"
+        args += ["-pix_fmt:%d" % out_idx, "p010le" if ten else "yuv420p"]
+        return args, gpu
     args = ["-c:%d" % out_idx, enc]
     if enc in ("libx264", "libx265"):
         args += ["-crf:%d" % out_idx, str(cfg["video_crf"]), "-preset:%d" % out_idx, cfg["video_preset"]]
@@ -953,6 +965,16 @@ def run(path, out_path, cfg, report_path=None):
         attempt = {"plan": plan, "command": cmd}
         report["attempts"].append(attempt)
         ok, left, why = try_fix(cmd, tmp, info, check, cfg, before, attempt)
+        if not ok and any(c.endswith("_nvenc") for c in cmd):
+            # the GPU could not take it (busy, odd format): same fix on the CPU
+            Log.say("GPU encode failed, trying on the CPU:", why)
+            _rm(tmp)
+            plan, cmd = plan_fix(path, out_path, info, check, dict(cfg, video_hwaccel="none"), escalate=escalate)
+            cmd[-1] = tmp
+            last_cmd = cmd
+            attempt = {"plan": plan, "command": cmd, "gpu_failed": why}
+            report["attempts"].append(attempt)
+            ok, left, why = try_fix(cmd, tmp, info, check, cfg, before, attempt)
         if not ok:
             Log.say("fix %d not kept:" % (n + 1), why)
             _rm(tmp)

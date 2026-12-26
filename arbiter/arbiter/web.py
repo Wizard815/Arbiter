@@ -1,4 +1,7 @@
-"""Read-only status page: GET / (page), /status (JSON), /findings (JSON)."""
+"""Status page: GET / (page), /status (JSON), /findings (JSON).
+
+POST /hook/sonarr and /hook/radarr take Sonarr/Radarr webhooks (Connect >
+Webhook, "On Series Add" / "On Movie Added") so a new title is checked at once."""
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,7 +52,7 @@ tick();setInterval(tick,10000);
 </script></body></html>"""
 
 
-def serve(port, snapshot, findings):
+def serve(port, snapshot, findings, hook=None):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -74,6 +77,21 @@ def serve(port, snapshot, findings):
                 self._send(200, "ok", "text/plain")
             else:
                 self._send(404, "not found", "text/plain")
+
+        def do_POST(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if not (hook and path.startswith("/hook/")):
+                self._send(404, "not found", "text/plain")
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}")
+            except ValueError:
+                self._send(400, "bad json", "text/plain")
+                return
+            # answer at once; the check runs in the background
+            threading.Thread(target=hook, args=(path.split("/")[2], body), daemon=True, name="hook").start()
+            self._send(200, "ok", "text/plain")
 
     httpd = ThreadingHTTPServer(("0.0.0.0", port), H)
     threading.Thread(target=httpd.serve_forever, daemon=True, name="web").start()

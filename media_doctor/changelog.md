@@ -1,4 +1,8 @@
 
+**<span style="color:#56adda">0.1.5</span>**
+- Re-encodes on the NVIDIA GPU (NVENC) with the CPU as backup: setting *Re-encode video on*, default GPU
+- A fix the GPU cannot encode is run again on the CPU
+
 **<span style="color:#56adda">0.1.4</span>**
 - Decode check on the NVIDIA GPU (NVDEC) with the CPU as backup: setting *Decode on*, default GPU
 - Codecs the GPU cannot decode (AV1, 10-bit H.264, 4:2:2) and GPU errors fall back to the CPU

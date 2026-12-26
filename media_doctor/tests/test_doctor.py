@@ -335,5 +335,22 @@ class TestMemoryWatchdog(unittest.TestCase):
             doctor.run_ffmpeg(cmd, 1, lambda line: None, max_mb=0)
 
 
+
+
+class NvencTest(unittest.TestCase):
+    def test_GPU_encoder_replaces_x265_and_keeps_10_bit(self):
+        cfg = dict(doctor.DEFAULTS, video_hwaccel="nvenc")
+        args, enc = doctor.video_codec_args({"codec_name": "hevc", "pix_fmt": "yuv420p10le"}, 0, cfg,
+                                            {"libx265", "hevc_nvenc"})
+        self.assertEqual(enc, "hevc_nvenc")
+        self.assertIn("p010le", args)
+        self.assertNotIn("-crf:0", args)
+
+    def test_CPU_when_the_GPU_encoder_is_missing(self):
+        cfg = dict(doctor.DEFAULTS, video_hwaccel="nvenc")
+        _, enc = doctor.video_codec_args({"codec_name": "h264", "pix_fmt": "yuv420p"}, 0, cfg, {"libx264"})
+        self.assertEqual(enc, "libx264")
+
+
 if __name__ == "__main__":
     unittest.main()
