@@ -53,6 +53,9 @@ class Unmanic:
     def post(self, path, body=None):
         return _call("POST", self.base + path, body if body is not None else {})
 
+    def delete(self, path, body=None):
+        return _call("DELETE", self.base + path, body if body is not None else {})
+
     def workers(self):
         return self.get("/workers/status").get("workers_status", [])
 
@@ -72,7 +75,8 @@ class Unmanic:
         return self.post("/workers/worker/resume", {"worker_id": wid})
 
     def terminate(self, wid):
-        return self.post("/workers/worker/terminate", {"worker_id": wid})
+        # Unmanic only accepts DELETE here; a POST gets HTTP 405
+        return self.delete("/workers/worker/terminate", {"worker_id": wid})
 
     def libraries(self):
         return self.get("/settings/libraries").get("libraries", [])

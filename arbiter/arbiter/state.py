@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS findings (
   detail TEXT, data TEXT, first_seen REAL, last_seen REAL, resolved_at REAL);
 CREATE TABLE IF NOT EXISTS requeue (path TEXT PRIMARY KEY, library_id INTEGER, added REAL);
 CREATE TABLE IF NOT EXISTS events (ts REAL, kind TEXT, text TEXT);
+CREATE TABLE IF NOT EXISTS gov_paused (worker_id TEXT PRIMARY KEY);
 """
 
 
@@ -116,6 +117,20 @@ class State:
 
     def drop_requeue(self, path):
         self.q("DELETE FROM requeue WHERE path=?", (path,))
+
+    # workers the governor paused (kept across restarts) -----------------
+    def gov_paused(self):
+        return {r[0] for r in self.q("SELECT worker_id FROM gov_paused")}
+
+    def set_gov_paused(self, ids):
+        with self.lock:
+            conn = self._conn()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM gov_paused")
+                    conn.executemany("INSERT INTO gov_paused VALUES(?)", [(i,) for i in sorted(ids)])
+            finally:
+                conn.close()
 
     # events ------------------------------------------------------------
     def event(self, kind, text):

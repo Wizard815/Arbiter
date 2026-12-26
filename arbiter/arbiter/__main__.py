@@ -23,7 +23,9 @@ class Arbiter:
         self.state = state_mod.State(prof["data_dir"])
         self.unmanic = Unmanic(prof["unmanic"]["url"])
         self.cpu = metrics.CpuMeter()
-        self.gov = governor.GovState()
+        # remember across restarts which workers we paused, or a restart
+        # would leave them paused with nobody to resume them
+        self.gov = governor.GovState(paused=self.state.gov_paused())
         self.m = {"cpu": None, "gpu": None, "vram": None}
         self.gpu_info = None
         self.workers, self.slots, self.unmanic_error = [], 0, None
@@ -69,6 +71,7 @@ class Arbiter:
         except Exception as e:
             self.unmanic_error = str(e)
             return
+        paused_before = set(self.gov.paused)
         for act, arg in governor.decide(time.time(), self.m, self.workers, self.slots, self.gov, self.lim):
             try:
                 if act == "slots":
@@ -93,6 +96,8 @@ class Arbiter:
                 log.info("governor: %s %s (%s)", act, arg, self.gov.note)
             except Exception as e:
                 log.warning("governor action %s %s failed: %s", act, arg, e)
+        if self.gov.paused != paused_before:
+            self.state.set_gov_paused(self.gov.paused)
         # put back what was terminated, once there is room again
         if self.scan_gate():
             for path, lib in self.state.take_requeue():
