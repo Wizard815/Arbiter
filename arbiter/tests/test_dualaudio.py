@@ -225,6 +225,31 @@ class TestDualAudio(Base):
             da.run_once()
             self.assertEqual(len(s.posts), 1, "a preview must not hold back the fetch")
 
+    def test_A_failed_download_is_retried_and_not_marked_bad(self):
+        s = Sonarr()
+        s.results = [rel("Show S01E01 English Dub", ["English"])]
+        da = self.make(s)
+
+        def refused(url):
+            raise OSError("Forbidden")
+        da.get = refused
+        da.run_once()
+        self.assertEqual(da.state.q("SELECT COUNT(*) FROM dual_bad", one=True)[0], 0)
+        due = da.waiting()["ep:200"] - time.time()
+        self.assertTrue(0 < due <= 6 * 3600, due)
+        da.get = lambda url: b"<nzb/>"
+        da.state.q("UPDATE dual_searched SET at=0")
+        da.run_once()
+        self.assertEqual(len(self.sab.added), 1)
+
+    def test_A_release_that_says_Dub_wins(self):
+        item = {"app": "sonarr", "series_id": 7, "season": 1, "episode": 1}
+        limits = {"blocked_formats": set(), "bad_titles": set(), "max_resolution": 1080}
+        picked = releases.pick_single([rel("Show.S01E01.WEBRip-iVy", ["English"], size=2e8),
+                                       rel("Show S01E01 [English Dub]", ["English"], size=3e8)],
+                                      item, "eng", 4e9, **limits)
+        self.assertEqual(picked["title"], "Show S01E01 [English Dub]")
+
     def test_Only_narrows_what_is_searched(self):
         s = Sonarr(audio=["jpn", "jpn"])
         self.make(s, only=["show s01e02"]).run_once()

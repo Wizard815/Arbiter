@@ -87,6 +87,7 @@ DEFAULTS = {
         "new_days": 90,                # aired this recently, dubs are still coming:
         "new_recheck_days": 3,
         "job_timeout_hours": 48,
+        "retry_hours": 6,              # a grab that failed: try that episode again after this
         "max_resolution": 1080,
         "max_second_gb_per_episode": 4,
         "max_second_total_gb": 500,

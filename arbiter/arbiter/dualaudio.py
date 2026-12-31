@@ -117,6 +117,7 @@ class DualAudio:
         self.get = get
         self.free = free or (lambda p: shutil.disk_usage(p).free)
         self.summary = {}
+        self.failed = set()
         for sql in SCHEMA:
             state.q(sql)
 
@@ -365,19 +366,23 @@ class DualAudio:
         return self.state.q("SELECT COUNT(*) FROM dual_log WHERE what=? AND at > ?",
                             (what, time.time() - DAY), one=True)[0]
 
-    def due(self, key, aired, last):
-        fresh = time.time() - aired < float(self.cfg["new_days"]) * DAY
-        wait = float(self.cfg["new_recheck_days"] if fresh else self.cfg["recheck_days"]) * DAY
-        return time.time() - last.get(key, 0) >= wait
+    def due(self, key, waiting):
+        return time.time() >= waiting.get(key, 0)
 
-    def searched(self):
-        """{key: when}. Kept per mode, so a preview does not hold back the real fetch."""
+    def waiting(self):
+        """{key: when it may be searched again}. Kept per mode, so a preview does not hold back the real fetch."""
         prefix = self.mode + " "
         return {k[len(prefix):]: at for k, at in self.state.q("SELECT key, at FROM dual_searched")
                 if k.startswith(prefix)}
 
-    def stamp(self, key):
-        self.state.q("INSERT OR REPLACE INTO dual_searched VALUES(?,?)", (self.mode + " " + key, time.time()))
+    def stamp(self, key, aired, failed=False):
+        """After a search: wait days for something new, or only hours if a grab failed."""
+        if failed:
+            wait = float(self.cfg["retry_hours"]) * 3600
+        else:
+            fresh = time.time() - aired < float(self.cfg["new_days"]) * DAY
+            wait = float(self.cfg["new_recheck_days"] if fresh else self.cfg["recheck_days"]) * DAY
+        self.state.q("INSERT OR REPLACE INTO dual_searched VALUES(?,?)", (self.mode + " " + key, time.time() + wait))
 
     def allowed(self, item):
         """`only` narrows searching to the titles or episodes it names (for trying it out)."""
@@ -391,9 +396,9 @@ class DualAudio:
 
     def queue(self, items, copies, busy):
         """What to search now: English gaps first, then newest aired."""
-        last = self.searched()
+        waiting = self.waiting()
         out = [i for i in items if i["wanted"] and i["langs"] and not WANT <= i["langs"]
-               and self.allowed(i) and i["key"] not in busy and "dual" not in copies.get(i["key"], {}) and self.due(i["key"], i["aired"], last)]
+               and self.allowed(i) and i["key"] not in busy and "dual" not in copies.get(i["key"], {}) and self.due(i["key"], waiting)]
         out.sort(key=lambda i: ("eng" in i["langs"] | set(copies.get(i["key"], {})), -i["aired"]))
         return out
 
@@ -428,7 +433,7 @@ class DualAudio:
                           and i["season"] == item["season"] and i["key"] not in done]
                 key = "season:%d:%d" % (item["series_id"], item["season"])
                 if len(season) >= int(self.cfg["season_search_from"]) \
-                        and self.due(key, max(i["aired"] for i in season), self.searched()):
+                        and self.due(key, self.waiting()):
                     group, season_key = season, key
                     path = "/release?seriesId=%d&seasonNumber=%d" % (item["series_id"], item["season"])
                 else:
@@ -438,15 +443,18 @@ class DualAudio:
             searches += 1
             self.state.q("INSERT INTO dual_log VALUES(?, 'search')", (time.time(),))
             results = self.apps[item["app"]].search(path)
+            self.failed = set()
             slots, handled = self._choose(group, results, copies, slots)
             done |= handled
             if season_key:
                 # episodes no pack covered get their own search in a later run
-                self.stamp(season_key)
-                for key in handled:
-                    self.stamp(key)
+                self.stamp(season_key, max(i["aired"] for i in group), failed=bool(self.failed))
+                for i in group:
+                    if i["key"] in handled | self.failed:
+                        self.stamp(i["key"], i["aired"], failed=i["key"] in self.failed)
+                done |= self.failed
             else:
-                self.stamp(item["key"])
+                self.stamp(item["key"], item["aired"], failed=item["key"] in self.failed)
                 done.add(item["key"])
         return searches
 
@@ -512,7 +520,9 @@ class DualAudio:
                 name = "%s%s-%d" % (JOB_PREFIX, items[0]["key"].replace(":", "-"), int(time.time()))
                 job["nzo"] = self.apps["sabnzbd"].add_nzb(self.get(r["downloadUrl"]), name, self.cfg["category"])
         except Exception as e:
-            self.state.q("INSERT OR REPLACE INTO dual_bad VALUES(?,?,?)", (title, str(e)[:300], time.time()))
+            # the indexer or app said no this time: the release itself is not known to be bad
+            self.failed |= {i["key"] for i in items}
+            self.state.event("dualaudio", "could not grab %s: %s" % (title, e))
             log.warning("grab failed: %s: %s", title, e)
             return False
         self._add_job(job)

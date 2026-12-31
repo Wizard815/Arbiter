@@ -6,6 +6,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from . import VERSION
+
 
 class ApiError(Exception):
     pass
@@ -36,7 +38,9 @@ def _call(method, url, body=None, headers=None, timeout=60):
 def fetch(url, timeout=120, limit=50 << 20):
     """A file's bytes (an NZB). The URL can carry a key, so it never reaches the error."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        # indexers answer 403 to Python's default client name
+        req = urllib.request.Request(url, headers={"User-Agent": "Arbiter/%s" % VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read(limit + 1)
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise ApiError("download from %s failed: %s" % (url.split("?")[0], getattr(e, "reason", e))) from None

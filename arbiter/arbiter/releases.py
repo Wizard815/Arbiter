@@ -78,11 +78,12 @@ def acceptable_second(r):
 def pick_dual(results, item, **limits):
     good = [r for r in results if claim(r) == "dual" and approved(r) and covers(r, item)
             and usable(r, **limits)]
-    return min(good, key=lambda r: r.get("releaseWeight") or 0, default=None)
+    # one that also lists English beats a bare "DUAL" in the name
+    return min(good, key=lambda r: ("eng" not in release_langs(r), r.get("releaseWeight") or 0), default=None)
 
 
 def pick_single(results, item, lang, max_bytes, **limits):
-    """The best one-language copy: highest resolution, then smallest."""
+    """The best one-language copy: for English one that says Dub, then highest resolution, then smallest."""
     good = []
     for r in results:
         if claim(r) != lang or not acceptable_second(r) or not covers(r, item) or not usable(r, **limits):
@@ -91,4 +92,5 @@ def pick_single(results, item, lang, max_bytes, **limits):
         if (r.get("size") or 0) / episodes > max_bytes or not r.get("downloadUrl"):
             continue
         good.append(r)
-    return min(good, key=lambda r: (-resolution(r), r.get("size") or 0), default=None)
+    return min(good, key=lambda r: (lang == "eng" and not _DUB_RE.search(r.get("title") or ""),
+                                    -resolution(r), r.get("size") or 0), default=None)
