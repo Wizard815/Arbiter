@@ -75,10 +75,17 @@ def acceptable_second(r):
     return all(x.startswith(_IGNORABLE) for x in reasons) and not r.get("temporarilyRejected")
 
 
-def pick_dual(results, item, **limits):
+def per_episode(r):
+    """A release's size for one episode (a pack's size is shared out)."""
+    episodes = len(r.get("mappedEpisodeNumbers") or []) or (12 if r.get("fullSeason") else 1)
+    return (r.get("size") or 0) / episodes
+
+
+def pick_dual(results, item, min_size_ratio=0.0, **limits):
     floor = item.get("resolution") or 0
+    smallest = (item.get("size") or 0) * min_size_ratio
     good = [r for r in results if claim(r) == "dual" and approved(r) and covers(r, item)
-            and resolution(r) >= floor and usable(r, **limits)]
+            and resolution(r) >= floor and per_episode(r) >= smallest and usable(r, **limits)]
     # one that also lists English beats a bare "DUAL" in the name
     return min(good, key=lambda r: ("eng" not in release_langs(r), r.get("releaseWeight") or 0), default=None)
 
@@ -89,8 +96,7 @@ def pick_single(results, item, lang, max_bytes, **limits):
     for r in results:
         if claim(r) != lang or not acceptable_second(r) or not covers(r, item) or not usable(r, **limits):
             continue
-        episodes = len(r.get("mappedEpisodeNumbers") or []) or (12 if r.get("fullSeason") else 1)
-        if (r.get("size") or 0) / episodes > max_bytes or not r.get("downloadUrl"):
+        if per_episode(r) > max_bytes or not r.get("downloadUrl"):
             continue
         good.append(r)
     return min(good, key=lambda r: (lang == "eng" and not _DUB_RE.search(r.get("title") or ""),

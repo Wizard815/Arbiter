@@ -682,7 +682,8 @@ class DualAudio:
         for item in group:
             if item["key"] in handled or (slots <= 0 and self.mode == "fetch"):
                 continue
-            found, lang = releases.pick_dual(worth("dual"), item, **limits), "dual"
+            found, lang = releases.pick_dual(
+                worth("dual"), item, float(self.cfg["min_size_ratio"]), **limits), "dual"
             if not found and self.cfg.get("second_copies", True):
                 for lang in releases.WANT:              # English first
                     if lang not in have(item):

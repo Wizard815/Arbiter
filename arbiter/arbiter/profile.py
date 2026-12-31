@@ -93,6 +93,7 @@ DEFAULTS = {
         "job_timeout_hours": 48,
         "retry_hours": 6,              # a grab that failed: try that episode again after this
         "max_resolution": 1080,
+        "min_size_ratio": 0.5,         # a dual release under half the old file's size per episode is passed over (0 = off)
         "max_second_gb_per_episode": 4,
         "max_second_total_gb": 500,
         "min_free_gb": 200,            # never download below this much free space

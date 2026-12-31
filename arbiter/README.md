@@ -19,7 +19,7 @@ inside its limits. One profile file (`data/profile.toml`, see
 
 `[dualaudio]` in the profile. Scope: titles in the anime root folder whose original language is Japanese. Languages come from Sonarr/Radarr's own reading of each file.
 
-1. A dual-audio release that Sonarr/Radarr approve, at the same resolution or higher, is grabbed through them and replaces the file.
+1. A dual-audio release that Sonarr/Radarr approve, at the same resolution or higher and at least half the old file's size (`min_size_ratio`), is grabbed through them and replaces the file.
 2. If there is none, Arbiter downloads only the missing language (English first) in the SABnzbd category `arbiter-anime`, checks it with ffprobe, and puts it in `Anime-Second`. Plex shows it as another version of the same episode.
 3. It keeps looking. When the main file has both languages, the second copy goes to the recycle folder for 14 days.
 

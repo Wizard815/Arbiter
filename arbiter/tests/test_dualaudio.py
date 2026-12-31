@@ -146,6 +146,13 @@ class TestClaims(unittest.TestCase):
         limits = {"blocked_formats": set(), "bad_titles": set(), "max_resolution": 1080}
         self.assertIsNone(releases.pick_dual([low], item, **limits))
 
+    def test_A_much_smaller_dual_release_is_refused(self):
+        item = {"app": "sonarr", "series_id": 7, "season": 1, "episode": 1, "size": 1.5e9}
+        limits = {"blocked_formats": set(), "bad_titles": set(), "max_resolution": 1080}
+        small = rel("Show S01E01 Dual Audio", size=0.46e9)
+        self.assertIsNone(releases.pick_dual([small], item, 0.5, **limits))
+        self.assertIsNotNone(releases.pick_dual([small], item, 0, **limits))
+
     def test_file_languages(self):
         self.assertEqual(langs_of({"audioLanguages": "jpn/eng"}), {"jpn", "eng"})
         self.assertIsNone(langs_of({"audioLanguages": ""}))
