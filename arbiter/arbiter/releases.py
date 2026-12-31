@@ -1,0 +1,86 @@
+"""Reading Sonarr/Radarr interactive search results: which audio a release
+claims, and which one to take. Pure functions, no network."""
+import re
+
+from .tracks import claims_dual, norm_lang
+
+WANT = ("eng", "jpn")
+# "English Dub", "Eng Dubbed", or a bare "Dubbed"/"Dub" tag
+_DUB_RE = re.compile(r"(?i)(?<![a-z])(dub|dubbed)(?![a-z])")
+_ENG_RE = re.compile(r"(?i)(?<![a-z])(english|eng)[ ._-]*(dub|dubbed|audio)(?![a-z])")
+# a second copy lives outside Sonarr, so "not an upgrade" reasons do not apply to it
+_IGNORABLE = ("existing file", "custom formats")
+
+
+def release_langs(r):
+    out = set()
+    for lang in r.get("languages") or []:
+        code = norm_lang((lang.get("name") or "").lower())
+        if code not in ("und", "unknown", "original"):
+            out.add(code)
+    return out
+
+
+def format_names(r):
+    return {(f.get("name") or "").lower() for f in r.get("customFormats") or []}
+
+
+def claim(r):
+    """'dual', 'eng', 'jpn' or None (can't tell, or another language)."""
+    title, langs = r.get("title") or "", release_langs(r)
+    if claims_dual(title) or set(WANT) <= langs or "anime dual audio" in format_names(r):
+        return "dual"
+    if _ENG_RE.search(title) or (langs == {"eng"}) or (_DUB_RE.search(title) and langs <= {"eng"}):
+        return "eng" if langs <= {"eng", "jpn"} else None
+    if langs == {"jpn"} and not _DUB_RE.search(title):
+        return "jpn"
+    return None
+
+
+def resolution(r):
+    return (((r.get("quality") or {}).get("quality") or {}).get("resolution")) or 0
+
+
+def covers(r, item):
+    """Is this result for this episode or movie (a season pack counts)?"""
+    if item["app"] == "radarr":
+        mid = r.get("mappedMovieId")
+        return mid in (None, item["arr_id"])
+    if r.get("mappedSeriesId") != item["series_id"] or r.get("mappedSeasonNumber") != item["season"]:
+        return False
+    return bool(r.get("fullSeason")) or item["episode"] in (r.get("mappedEpisodeNumbers") or [])
+
+
+def usable(r, blocked_formats, bad_titles, max_resolution):
+    return (r.get("protocol") == "usenet" and r.get("title") not in bad_titles
+            and resolution(r) <= max_resolution and not (format_names(r) & blocked_formats))
+
+
+def approved(r):
+    """Sonarr/Radarr themselves would grab it as an upgrade."""
+    return not r.get("rejected") and not r.get("temporarilyRejected")
+
+
+def acceptable_second(r):
+    """Fine as a second copy: every reason against it is about the file already there."""
+    reasons = [str(x).lower() for x in r.get("rejections") or []]
+    return all(x.startswith(_IGNORABLE) for x in reasons) and not r.get("temporarilyRejected")
+
+
+def pick_dual(results, item, **limits):
+    good = [r for r in results if claim(r) == "dual" and approved(r) and covers(r, item)
+            and usable(r, **limits)]
+    return min(good, key=lambda r: r.get("releaseWeight") or 0, default=None)
+
+
+def pick_single(results, item, lang, max_bytes, **limits):
+    """The best one-language copy: highest resolution, then smallest."""
+    good = []
+    for r in results:
+        if claim(r) != lang or not acceptable_second(r) or not covers(r, item) or not usable(r, **limits):
+            continue
+        episodes = len(r.get("mappedEpisodeNumbers") or []) or (12 if r.get("fullSeason") else 1)
+        if (r.get("size") or 0) / episodes > max_bytes or not r.get("downloadUrl"):
+            continue
+        good.append(r)
+    return min(good, key=lambda r: (-resolution(r), r.get("size") or 0), default=None)

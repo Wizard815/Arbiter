@@ -12,7 +12,38 @@ inside its limits. One profile file (`data/profile.toml`, see
 | **Transcode** | Files in an old codec (`[transcode] codecs`, h264 by default), and Dolby Vision files when `dolby_vision = true`, are queued to their own Unmanic library (`[transcode.libraries]`), whose video_transcoder makes HEVC. At most `max_pending` wait at once and `max_per_day` a day; a file still in that codec after `retry_days` is sent again. |
 | **Redownload** | A file still damaged after Media Doctor's repair gets a full decode; if that confirms it, Sonarr/Radarr delete it and search again (`max_per_day`). Untracked copies are only reported. |
 | **Tracks** | From the same ffprobe: Dolby Vision, audio languages and English subtitles (embedded and `Name.en.srt`/`Name.en.forced.srt` sidecars). Findings: `dolby_vision`; `fake_dual` (name claims dual audio but no English or no original-language track, the dual-audio-guard rules, only under `dual_roots`); `forced_only_subs` (foreign audio and the only English subtitles are forced/signs); `sub_wrongly_forced` (an embedded English track flagged forced that has full dialogue, so Plex treats it as forced); `sub_looks_forced` (an English sidecar with signs-track line counts saved as the full one). Open findings are looked at again daily. |
+| **Anime audio** (every 30 min, off by default) | Anime without both Japanese and English audio: search, replace with dual audio, or keep a second copy. See below. |
 | **Status page** | `http://SERVER:8116/` (JSON at `/status` and `/findings`). |
+
+## Anime audio
+
+`[dualaudio]` in the profile. Scope: titles in the anime root folder whose original language is Japanese. Languages come from Sonarr/Radarr's own reading of each file.
+
+1. A dual-audio release that Sonarr/Radarr approve is grabbed through them and replaces the file.
+2. If there is none, Arbiter downloads only the missing language (English first) in the SABnzbd category `arbiter-anime`, checks it with ffprobe, and puts it in `Anime-Second`. Plex shows it as another version of the same episode.
+3. It keeps looking. When the main file has both languages, the second copy goes to the recycle folder for 14 days.
+
+Unmonitored episodes are never searched. Specials are skipped.
+
+**What goes wrong**
+
+- Plex's "Play Version" list does not say which version is English. Check the audio menu after picking one.
+- Plex may start either version by itself.
+- Watched state is shared by both versions.
+- A release named English can still be wrong. Arbiter rejects a file without the audio track it claimed, a wrong length, or a Japanese copy without English subtitles. It cannot hear a track that is tagged wrong.
+- Second copies are not repaired, re-encoded or given subtitles by Unmanic or Bazarr.
+
+**Turn it on**
+
+1. Make the folders `Media/Anime-Second/shows`, `Media/Anime-Second/movies` and `_anime-second-recycle` (owner nobody:users).
+2. SABnzbd: add the category `arbiter-anime`, with no script.
+3. Recreate the container (the compose file has two new mounts).
+4. Set `enabled = true`, `mode = "report"`, restart, and read the counts on the status page. `docker exec arbiter python -m arbiter --audio-report` prints the list.
+5. Set `mode = "preview"` for a day and read the "would grab" lines.
+6. Plex: add `/media/Anime-Second/shows` to Anime-Shows and `/media/Anime-Second/movies` to Anime-Movies.
+7. Set `mode = "fetch"`.
+
+To stop it, set `enabled = false`. To undo, remove the two Plex folders; the main files are only ever changed by Sonarr/Radarr.
 
 ## Run
 
