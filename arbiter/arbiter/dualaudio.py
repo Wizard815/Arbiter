@@ -49,6 +49,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS dual_second (key TEXT, lang TEXT, path TEXT, size INTEGER, added REAL, "
     "PRIMARY KEY (key, lang))",
     "CREATE TABLE IF NOT EXISTS dual_bad (title TEXT PRIMARY KEY, why TEXT, at REAL)",
+    "CREATE TABLE IF NOT EXISTS dual_relabel (path TEXT PRIMARY KEY, data TEXT, since REAL)",
 )
 
 
@@ -81,6 +82,14 @@ def when(iso):
 
 def clean_name(text):
     return re.sub(r'[\\/:*?"<>|]+', " ", text or "").strip(" .")[:120]
+
+
+LABELS = ("quality", "languages", "releaseGroup", "sceneName")
+
+
+def labels_of(file_record):
+    """What Sonarr/Radarr knew about a file and cannot read back from the file itself."""
+    return {k: file_record[k] for k in LABELS if file_record.get(k)}
 
 
 def ffprobe(path):
@@ -121,6 +130,7 @@ class DualAudio:
         self.probe = probe
         self.get = get
         self.free = free or (lambda p: shutil.disk_usage(p).free)
+        self.sleep = time.sleep
         self.summary = {}
         self.failed = set()
         self.items = []
@@ -162,7 +172,7 @@ class DualAudio:
                     "season": e["seasonNumber"], "episode": e["episodeNumber"], "title": s["title"],
                     "name": e.get("title"), "folder": os.path.basename(s["path"].rstrip("/")),
                     "wanted": bool(s.get("monitored", True) and e.get("monitored")),
-                    "path": f.get("path"), "size": f.get("size") or 0,
+                    "path": f.get("path"), "size": f.get("size") or 0, "labels": labels_of(f),
                     "aired": when(e.get("airDateUtc")), "file_id": f["id"], "langs": langs_of(info),
                     "runtime": clock_seconds(info.get("runTime"))})
         return out
@@ -178,7 +188,7 @@ class DualAudio:
             out.append({
                 "key": "movie:%d" % m["id"], "app": "radarr", "arr_id": m["id"], "title": m["title"],
                 "year": m.get("year"), "folder": os.path.basename(m["path"].rstrip("/")),
-                "path": f.get("path"), "size": f.get("size") or 0,
+                "path": f.get("path"), "size": f.get("size") or 0, "labels": labels_of(f),
                 "wanted": bool(m.get("monitored")), "aired": when(m.get("digitalRelease") or m.get("inCinemas")),
                 "file_id": f.get("id"), "langs": langs_of(info), "runtime": clock_seconds(info.get("runTime"))})
         return out
@@ -201,12 +211,19 @@ class DualAudio:
             item = by_key.get(key)
             if not item or not item["langs"]:
                 continue
+            if not any(l in item["langs"] or WANT <= item["langs"] for l in copies):
+                continue
+            main = self.local(item["path"])
+            try:                                        # the listing can be stale: read the file itself
+                real = self.inspect_copy(main)[0] if main and os.path.isfile(main) else set()
+            except (ValueError, OSError, subprocess.SubprocessError):
+                real = set()
             for lang, (path, _) in copies.items():
-                if lang in item["langs"] or WANT <= item["langs"]:
+                if lang in real or WANT <= real:
                     self._recycle(path)
                     self.state.q("DELETE FROM dual_second WHERE key=? AND lang=?", (key, lang))
                     self.state.event("dualaudio", "%s now has %s: recycled %s" % (
-                        item["title"], "/".join(sorted(item["langs"])), os.path.basename(path)))
+                        item["title"], "/".join(sorted(real)), os.path.basename(path)))
 
     def _recycle(self, path):
         day = os.path.join(self.cfg["recycle_root"], time.strftime("%Y-%m-%d"))
@@ -267,7 +284,8 @@ class DualAudio:
                     raise OSError("the copy of %s is incomplete" % item["path"])
                 out[item["path"]] = {"keys": [item["key"]], "file_id": item["file_id"], "path": item["path"],
                                      "kept": dest, "arr_id": item["arr_id"], "series_id": item.get("series_id"),
-                                     "size": os.path.getsize(source), "title": item["title"]}
+                                     "size": os.path.getsize(source), "title": item["title"],
+                                     "labels": item.get("labels") or {}}
         except OSError:
             shutil.rmtree(folder, ignore_errors=True)
             raise
@@ -297,7 +315,7 @@ class DualAudio:
         return {l for l, _ in audio}, english, float((info.get("format") or {}).get("duration") or 0)
 
     def verdict(self, entry, new_path):
-        """'good', 'same' (nothing gained, nothing lost) or why the old file must come back."""
+        """'good', or why the old file must come back."""
         old = os.path.join(entry["kept"], os.path.basename(entry["path"]))
         try:
             had, had_subs, had_seconds = self.inspect_copy(old)
@@ -311,7 +329,9 @@ class DualAudio:
             return "the new file has another length (%d min, was %d)" % (seconds / 60, had_seconds / 60)
         if had_subs and not subs and "eng" not in had:
             return "the new file lost the English subtitles"
-        return "good" if WANT <= got else "same"
+        if not WANT <= got:
+            return "the new file does not have both English and Japanese audio"
+        return "good"
 
     def restore(self, app, entry, new_id):
         """Put a kept file back and have Sonarr/Radarr read it again."""
@@ -333,6 +353,37 @@ class DualAudio:
         else:
             arr.post("/command", {"name": "RescanMovie", "movieId": entry["arr_id"]})
         self._drop(entry)
+        if entry.get("labels"):
+            data = {"app": app, "owner": entry["series_id"] if app == "sonarr" else entry["arr_id"],
+                    "labels": entry["labels"]}
+            self.state.q("INSERT OR REPLACE INTO dual_relabel VALUES(?,?,?)",
+                         (entry["path"], json.dumps(data), time.time()))
+            self.relabel(wait=int(self.cfg.get("relabel_wait", 90)))
+
+    def relabel(self, wait=0):
+        """A rescan guesses quality from the file name: give restored files their own labels again."""
+        for path, data, since in self.state.q("SELECT path, data, since FROM dual_relabel"):
+            data = json.loads(data)
+            kind, query = ("episodefile", "seriesId") if data["app"] == "sonarr" else ("moviefile", "movieId")
+            arr = self.apps.get(data["app"])
+            if not arr:
+                continue
+            done = False
+            for attempt in range(wait // 5 + 1):
+                if attempt:
+                    self.sleep(5)
+                try:
+                    found = [f for f in arr.get("/%s?%s=%d" % (kind, query, data["owner"])) if f.get("path") == path]
+                    if found:
+                        arr.put("/%s/bulk" % kind, [dict(data["labels"], id=found[0]["id"])])
+                        done = True
+                        break
+                except Exception as e:
+                    log.warning("relabel %s: %s", path, e)
+            if done or time.time() - since > DAY:
+                self.state.q("DELETE FROM dual_relabel WHERE path=?", (path,))
+                if not done:
+                    self.state.event("dualaudio", "check the quality label of %s: it could not be set back" % path)
 
     # jobs -----------------------------------------------------------------
     def jobs(self):
@@ -386,9 +437,7 @@ class DualAudio:
                     if not why:
                         waiting.append(entry)
                         continue
-                if why in ("good", "same"):
-                    if why == "same":
-                        bad = bad or "the new file still lacks a language"
+                if why == "good":
                     self._release(entry)
                     continue
                 if self._try_restore(job["app"], entry, item["file_id"], why):
@@ -733,6 +782,7 @@ class DualAudio:
 
     def run_once(self):
         items = self.items = self.scan()
+        self.relabel()
         self.check_jobs(items)          # in every mode: an old file may be waiting to be put back
         if self.mode == "fetch":
             self.retire(items)

@@ -30,7 +30,7 @@ class Sonarr:
         self.monitored = monitored or [True] * len(self.audio)
         self.original = original
         self.results, self.posts, self.searches, self.deleted = [], [], [], []
-        self.ids = {}
+        self.ids, self.puts = {}, []
 
     def get(self, path):
         if path == "/series":
@@ -39,7 +39,7 @@ class Sonarr:
                     {"id": 8, "title": "Cartoon", "path": "/media/Cartoon-Show/Cartoon",
                      "originalLanguage": {"name": "Japanese"}}]
         if path.startswith("/episodefile"):
-            return [{"id": self.ids.get(n, 100 + n), "path": "/media/Anime-Show/Show (2020)/Season 1/E%02d.mkv" % (n + 1),
+            return [{"id": self.ids.get(n, 100 + n), "quality": {"quality": {"name": "Bluray-1080p"}}, "path": "/media/Anime-Show/Show (2020)/Season 1/E%02d.mkv" % (n + 1),
                      "mediaInfo": {"audioLanguages": a, "runTime": "23:40"}} for n, a in enumerate(self.audio)]
         return [{"id": 200 + n, "seasonNumber": 1, "episodeNumber": n + 1,
                  "episodeFileId": self.ids.get(n, 100 + n),
@@ -52,6 +52,9 @@ class Sonarr:
 
     def post(self, path, body):
         self.posts.append((path, body))
+
+    def put(self, path, body):
+        self.puts.append((path, body))
 
     def delete(self, path):
         self.deleted.append(path)
@@ -99,6 +102,7 @@ class Base(unittest.TestCase):
         self.sonarr, self.sab = sonarr, Sab()
         self.da = DualAudio(prof, State(self.tmp), {"sonarr": sonarr, "sabnzbd": self.sab},
                             probe=probe or probe_with(["eng"]), get=lambda url: b"<nzb/>", free=lambda p: 1e12)
+        self.da.sleep = lambda seconds: None
         return self.da
 
     def finish_download(self, files=("video.S01E01.mkv",)):
@@ -290,6 +294,8 @@ class TestDualAudio(Base):
         self.assertEqual(content, "old 1")
         self.assertEqual(s.deleted, ["/episodefile/500"])
         self.assertIn(("/command", {"name": "RescanSeries", "seriesId": 7}), s.posts)
+        self.assertEqual(s.puts, [("/episodefile/bulk", [{"quality": {"quality": {"name": "Bluray-1080p"}},
+                                                          "id": 500}])])
         self.assertEqual([t for t, in da.state.q("SELECT title FROM dual_bad")], ["Show S01E01 Dual Audio"])
 
     def test_An_old_file_is_still_put_back_after_switching_to_preview(self):
@@ -304,6 +310,23 @@ class TestDualAudio(Base):
         da.run_once()
         with open(episode) as h:
             self.assertEqual(h.read(), "old 1")
+
+    def test_A_one_language_replacement_is_undone_even_if_nothing_was_lost(self):
+        # our pick failed and Sonarr imported another Japanese-only file over a better one
+        s, da, content = self.replaced(["jpn"])
+        self.assertEqual(content, "old 1")
+
+    def test_A_second_copy_stays_when_the_listing_is_wrong(self):
+        s = Sonarr()
+        s.results = [rel("Show S01E01 English Dub", ["English"])]
+        da = self.make(s)
+        da.run_once()
+        self.finish_download()
+        da.run_once()
+        s.audio = ["jpn/eng"]                     # the listing says dual; the file on disk does not
+        da.probe = probe_with(["jpn"], ["eng"])
+        da.run_once()
+        self.assertEqual(list(da.seconds()), ["ep:200"])
 
     def test_A_real_dual_release_keeps_the_old_file_in_the_recycle_folder(self):
         s, da, content = self.replaced(["jpn", "eng"])
