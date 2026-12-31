@@ -92,6 +92,10 @@ def labels_of(file_record):
     return {k: file_record[k] for k in LABELS if file_record.get(k)}
 
 
+def resolution_of(file_record):
+    return (((file_record.get("quality") or {}).get("quality") or {}).get("resolution")) or 0
+
+
 def ffprobe(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
                        capture_output=True, timeout=120)
@@ -172,7 +176,7 @@ class DualAudio:
                     "season": e["seasonNumber"], "episode": e["episodeNumber"], "title": s["title"],
                     "name": e.get("title"), "folder": os.path.basename(s["path"].rstrip("/")),
                     "wanted": bool(s.get("monitored", True) and e.get("monitored")),
-                    "path": f.get("path"), "size": f.get("size") or 0, "labels": labels_of(f),
+                    "path": f.get("path"), "size": f.get("size") or 0, "labels": labels_of(f), "resolution": resolution_of(f),
                     "aired": when(e.get("airDateUtc")), "file_id": f["id"], "langs": langs_of(info),
                     "runtime": clock_seconds(info.get("runTime"))})
         return out
@@ -188,7 +192,7 @@ class DualAudio:
             out.append({
                 "key": "movie:%d" % m["id"], "app": "radarr", "arr_id": m["id"], "title": m["title"],
                 "year": m.get("year"), "folder": os.path.basename(m["path"].rstrip("/")),
-                "path": f.get("path"), "size": f.get("size") or 0, "labels": labels_of(f),
+                "path": f.get("path"), "size": f.get("size") or 0, "labels": labels_of(f), "resolution": resolution_of(f),
                 "wanted": bool(m.get("monitored")), "aired": when(m.get("digitalRelease") or m.get("inCinemas")),
                 "file_id": f.get("id"), "langs": langs_of(info), "runtime": clock_seconds(info.get("runTime"))})
         return out

@@ -139,6 +139,13 @@ class TestClaims(unittest.TestCase):
         self.assertTrue(releases.covers(rel("Show.S01E01.BDRip"), item))
         self.assertTrue(releases.covers(rel("[Subs] Show - 01"), item))
 
+    def test_Dual_never_lowers_the_resolution(self):
+        item = {"app": "sonarr", "series_id": 7, "season": 1, "episode": 1, "resolution": 1080}
+        low = rel("Show S01E01 Dual Audio")
+        low["quality"]["quality"]["resolution"] = 720
+        limits = {"blocked_formats": set(), "bad_titles": set(), "max_resolution": 1080}
+        self.assertIsNone(releases.pick_dual([low], item, **limits))
+
     def test_file_languages(self):
         self.assertEqual(langs_of({"audioLanguages": "jpn/eng"}), {"jpn", "eng"})
         self.assertIsNone(langs_of({"audioLanguages": ""}))

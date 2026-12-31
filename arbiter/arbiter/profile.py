@@ -52,6 +52,7 @@ DEFAULTS = {
     "redownload": {
         "enabled": False,
         "max_per_day": 10,
+        "keep_root": "/second-recycle",  # the old file is copied here first (compose.dualaudio.yaml mounts it)
     },
     "audit": {
         "enabled": True,

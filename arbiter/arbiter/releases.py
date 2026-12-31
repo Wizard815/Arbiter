@@ -76,8 +76,9 @@ def acceptable_second(r):
 
 
 def pick_dual(results, item, **limits):
+    floor = item.get("resolution") or 0
     good = [r for r in results if claim(r) == "dual" and approved(r) and covers(r, item)
-            and usable(r, **limits)]
+            and resolution(r) >= floor and usable(r, **limits)]
     # one that also lists English beats a bare "DUAL" in the name
     return min(good, key=lambda r: ("eng" not in release_langs(r), r.get("releaseWeight") or 0), default=None)
 

@@ -47,6 +47,11 @@ def classify_findings(findings):
     return "clean"
 
 
+def repaired_this(mtime, queued_at, now=None):
+    """Was the repair queued at `queued_at` a repair of the file as it is now?"""
+    return (now or time.time()) - queued_at < 14 * 86400 and mtime <= queued_at + 86400
+
+
 class Scanner:
     def __init__(self, prof, state, unmanic, gate, redownloader=None):
         self.p = prof["scan"]
@@ -147,7 +152,12 @@ class Scanner:
             self.progress["checked"] += 1
             if status == "damaged":
                 before = self.state.file_row(path)
-                tried = bool(before and before[5])
+                queued = before[5] if before else None
+                # a mark from long ago, or from before the file was replaced, says
+                # nothing about this file: it gets its own repair first
+                tried = bool(queued) and repaired_this(st.st_mtime, queued)
+                if queued and not tried:
+                    self.state.q("UPDATE files SET queued_at=NULL, repair_tries=NULL WHERE path=?", (path,))
                 log.info("damaged: %s (%s)", path, summarize(serious))
                 detail = summarize(serious)
                 if tried:
@@ -248,6 +258,9 @@ class Scanner:
                          (time.time(), "file:" + path))
             return
         detail = summarize(serious)
+        if all(f["kind"] == "timestamps" for f in serious):
+            log.info("%s only has bad timestamps and still plays, not deleting it", path)
+            return
         try:
             note = self.redl.replace(path)
             self.state.upsert_finding("file:" + path, "scan", "redownloading", "warning",
