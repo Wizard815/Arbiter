@@ -111,6 +111,18 @@ class TestClaims(unittest.TestCase):
         self.assertIsNone(releases.claim(rel("Show S01E01 German Dubbed", ["German"])))
         self.assertIsNone(releases.claim(rel("Show S01E01", [])))
 
+    def test_DUAL_in_another_language_is_not_dual(self):
+        self.assertIsNone(releases.claim(rel("Show S01E01 DUAL-OLYMPUS", ["Japanese", "Portuguese (Brazil)"])))
+        self.assertIsNone(releases.claim(rel("Show S01E01 Dual Audio", ["Japanese", "Italian"])))
+        self.assertEqual(releases.claim(rel("Show S01E01 MULTi DUAL", ["Japanese", "English", "German"])), "dual")
+
+    def test_Another_season_in_the_title_is_not_this_episode(self):
+        item = {"app": "sonarr", "series_id": 7, "season": 1, "episode": 1}
+        self.assertFalse(releases.covers(rel("[Rurni] Show Season 3 Episode 01 (Dual Audio)"), item))
+        self.assertFalse(releases.covers(rel("Show.S03E01.Dual.Audio"), item))
+        self.assertTrue(releases.covers(rel("Show.S01E01.BDRip"), item))
+        self.assertTrue(releases.covers(rel("[Subs] Show - 01"), item))
+
     def test_file_languages(self):
         self.assertEqual(langs_of({"audioLanguages": "jpn/eng"}), {"jpn", "eng"})
         self.assertIsNone(langs_of({"audioLanguages": ""}))

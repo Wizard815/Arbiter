@@ -9,6 +9,7 @@ WANT = ("eng", "jpn")
 _DUB_RE = re.compile(r"(?i)(?<![a-z])(dub|dubbed)(?![a-z])")
 _ENG_RE = re.compile(r"(?i)(?<![a-z])(english|eng)[ ._-]*(dub|dubbed|audio)(?![a-z])")
 # a second copy lives outside Sonarr, so "not an upgrade" reasons do not apply to it
+_SEASON_RE = re.compile(r"(?i)(?<![a-z])(?:season[ ._-]*|s(?=\d{1,2}[ ._-]*e\d))(\d{1,2})(?!\d)")
 _IGNORABLE = ("existing file", "custom formats")
 
 
@@ -28,6 +29,9 @@ def format_names(r):
 def claim(r):
     """'dual', 'eng', 'jpn' or None (can't tell, or another language)."""
     title, langs = r.get("title") or "", release_langs(r)
+    # "DUAL" is often Portuguese or Italian plus Japanese: believe the listed languages first
+    if langs - set(WANT) and "eng" not in langs:
+        return None
     if claims_dual(title) or set(WANT) <= langs or "anime dual audio" in format_names(r):
         return "dual"
     if _ENG_RE.search(title) or (langs == {"eng"}) or (_DUB_RE.search(title) and langs <= {"eng"}):
@@ -47,6 +51,10 @@ def covers(r, item):
         mid = r.get("mappedMovieId")
         return mid in (None, item["arr_id"])
     if r.get("mappedSeriesId") != item["series_id"] or r.get("mappedSeasonNumber") != item["season"]:
+        return False
+    # Sonarr sometimes reads "Season 3 Episode 01" as S01E01: a title naming another season is not it
+    named = {int(n) for n in _SEASON_RE.findall(r.get("title") or "")}
+    if named and item["season"] not in named:
         return False
     return bool(r.get("fullSeason")) or item["episode"] in (r.get("mappedEpisodeNumbers") or [])
 

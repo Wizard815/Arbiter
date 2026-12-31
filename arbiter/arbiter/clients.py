@@ -156,7 +156,7 @@ class Arr:
 
     def search(self, path):
         """Interactive search: asks every indexer and only lists; nothing is grabbed."""
-        return _call("GET", self.base + path, headers=self.h, timeout=300)
+        return _call("GET", self.base + path, headers=self.h, timeout=600)
 
     def parse(self, title):
         return self.get("/parse?" + urllib.parse.urlencode({"title": title}))

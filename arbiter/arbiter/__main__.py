@@ -202,7 +202,7 @@ class Arbiter:
                       "action": self.p["audit"]["action"]},
             "dualaudio": {"enabled": self.dualaudio.enabled(), "mode": self.dualaudio.mode,
                           "counts": self.dualaudio.summary},
-            "findings": self.state.open_findings(200),
+            "findings": self.state.open_findings(1000),
             "events": self.state.recent_events(40),
         }
 
