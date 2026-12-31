@@ -92,6 +92,7 @@ DEFAULTS = {
         "max_second_total_gb": 500,
         "min_free_gb": 200,            # never download below this much free space
         "specials": False,             # season 0
+        "only": [],                    # search only these: "Title" or "Title S01E03"
         "blocked_formats": ["Anime Raws", "Anime LQ Groups", "AV1", "VOSTFR", "Not Japanese/English"],
         "uid": 99,
         "gid": 100,

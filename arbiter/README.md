@@ -25,6 +25,8 @@ inside its limits. One profile file (`data/profile.toml`, see
 
 Unmonitored episodes are never searched. Specials are skipped.
 
+To try it on a few episodes first, set `only = ["Title S01E03", "Other title"]`. Nothing else is searched.
+
 **What goes wrong**
 
 - Plex's "Play Version" list does not say which version is English. Check the audio menu after picking one.

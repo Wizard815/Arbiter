@@ -379,11 +379,21 @@ class DualAudio:
     def stamp(self, key):
         self.state.q("INSERT OR REPLACE INTO dual_searched VALUES(?,?)", (self.mode + " " + key, time.time()))
 
+    def allowed(self, item):
+        """`only` narrows searching to the titles or episodes it names (for trying it out)."""
+        only = {x.casefold() for x in self.cfg.get("only") or []}
+        if not only:
+            return True
+        names = [item["title"]]
+        if item["app"] == "sonarr":
+            names.append("%s S%02dE%02d" % (item["title"], item["season"], item["episode"]))
+        return any(n.casefold() in only for n in names)
+
     def queue(self, items, copies, busy):
         """What to search now: English gaps first, then newest aired."""
         last = self.searched()
         out = [i for i in items if i["wanted"] and i["langs"] and not WANT <= i["langs"]
-               and i["key"] not in busy and "dual" not in copies.get(i["key"], {}) and self.due(i["key"], i["aired"], last)]
+               and self.allowed(i) and i["key"] not in busy and "dual" not in copies.get(i["key"], {}) and self.due(i["key"], i["aired"], last)]
         out.sort(key=lambda i: ("eng" in i["langs"] | set(copies.get(i["key"], {})), -i["aired"]))
         return out
 

@@ -213,6 +213,11 @@ class TestDualAudio(Base):
             da.run_once()
             self.assertEqual(len(s.posts), 1, "a preview must not hold back the fetch")
 
+    def test_Only_narrows_what_is_searched(self):
+        s = Sonarr(audio=["jpn", "jpn"])
+        self.make(s, only=["show s01e02"]).run_once()
+        self.assertEqual(s.searches, ["/release?episodeId=201"])
+
     def test_No_grab_when_the_disk_is_low(self):
         s = Sonarr()
         s.results = [rel("Show S01E01 Dual Audio")]
