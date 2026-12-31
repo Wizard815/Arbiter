@@ -39,7 +39,8 @@ To try it on a few episodes first, set `only = ["Title S01E03", "Other title"]`.
 
 1. Make the folders `Media/Anime-Second/shows`, `Media/Anime-Second/movies` and `_anime-second-recycle` (owner nobody:users).
 2. SABnzbd: add the category `arbiter-anime`, with no script.
-3. Recreate the container (the compose file has two new mounts).
+3. Recreate the container with the add-on file, which mounts the two folders:
+   `docker compose -f arbiter/compose.yaml -f arbiter/compose.dualaudio.yaml up -d` (add `-f arbiter/compose.override.yaml` if you have one). Pass the add-on file on every later `up`, or the mounts go away.
 4. Set `enabled = true`, `mode = "report"`, restart, and read the counts on the status page. `docker exec arbiter python -m arbiter --audio-report` prints the list.
 5. Set `mode = "preview"` for a day and read the "would grab" lines.
 6. Plex: add `/media/Anime-Second/shows` to Anime-Shows and `/media/Anime-Second/movies` to Anime-Movies.

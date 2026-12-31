@@ -35,10 +35,6 @@ services:
       - /mnt/user/OnePiece/MediaPlundered/Media/Cartoon-Movie:/library/cartoon-movie:ro
       - /mnt/user/OnePiece/MediaPlundered/Media/Show:/library/show:ro
       - /mnt/user/OnePiece/MediaPlundered/Media/Movie:/library/movie:ro
-      # second copies of anime (dualaudio): a folder inside Media so Plex sees it,
-      # and a recycle folder outside it
-      - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Second:/second
-      - /mnt/user/OnePiece/MediaPlundered/_anime-second-recycle:/second-recycle
       # API keys are read from the apps' own config files, read only
       - /mnt/user/appdata/binhex-sonarr/config.xml:/keys/sonarr.xml:ro
       - /mnt/user/appdata/binhex-radarr/config.xml:/keys/radarr.xml:ro
