@@ -29,7 +29,8 @@ class Sonarr:
         self.audio = list(audio)
         self.monitored = monitored or [True] * len(self.audio)
         self.original = original
-        self.results, self.posts, self.searches = [], [], []
+        self.results, self.posts, self.searches, self.deleted = [], [], [], []
+        self.ids = {}
 
     def get(self, path):
         if path == "/series":
@@ -38,9 +39,10 @@ class Sonarr:
                     {"id": 8, "title": "Cartoon", "path": "/media/Cartoon-Show/Cartoon",
                      "originalLanguage": {"name": "Japanese"}}]
         if path.startswith("/episodefile"):
-            return [{"id": 100 + n, "mediaInfo": {"audioLanguages": a, "runTime": "23:40"}}
-                    for n, a in enumerate(self.audio)]
-        return [{"id": 200 + n, "seasonNumber": 1, "episodeNumber": n + 1, "episodeFileId": 100 + n,
+            return [{"id": self.ids.get(n, 100 + n), "path": "/media/Anime-Show/Show (2020)/Season 1/E%02d.mkv" % (n + 1),
+                     "mediaInfo": {"audioLanguages": a, "runTime": "23:40"}} for n, a in enumerate(self.audio)]
+        return [{"id": 200 + n, "seasonNumber": 1, "episodeNumber": n + 1,
+                 "episodeFileId": self.ids.get(n, 100 + n),
                  "title": "Ep %d" % (n + 1), "monitored": self.monitored[n], "airDateUtc": "2020-01-01T00:00:00Z"}
                 for n in range(len(self.audio))]
 
@@ -50,6 +52,9 @@ class Sonarr:
 
     def post(self, path, body):
         self.posts.append((path, body))
+
+    def delete(self, path):
+        self.deleted.append(path)
 
     def parse(self, name):
         n = int(name.split("E")[1][:2])
@@ -80,9 +85,16 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         conf = dict(DEFAULTS["dualaudio"], enabled=True, mode="fetch", uid=os.getuid(), gid=os.getgid(),
                     second_root=os.path.join(self.tmp, "second"), recycle_root=os.path.join(self.tmp, "bin"),
-                    sab_done=os.path.join(self.tmp, "done"), **cfg)
+                    sab_done=os.path.join(self.tmp, "done"),
+                    write_roots={"/media/Anime-Show": os.path.join(self.tmp, "lib")}, **cfg)
         os.makedirs(conf["second_root"])
         os.makedirs(conf["sab_done"])
+        os.makedirs(conf["recycle_root"])
+        season = os.path.join(self.tmp, "lib", "Show (2020)", "Season 1")
+        os.makedirs(season)
+        for n in range(len(sonarr.audio)):
+            with open(os.path.join(season, "E%02d.mkv" % (n + 1)), "w") as h:
+                h.write("old %d" % (n + 1))
         prof = {"dualaudio": conf, "audit": {"roots": {"sonarr": {"anime": "/media/Anime-Show"}}}}
         self.sonarr, self.sab = sonarr, Sab()
         self.da = DualAudio(prof, State(self.tmp), {"sonarr": sonarr, "sabnzbd": self.sab},
@@ -135,6 +147,7 @@ class TestDualAudio(Base):
         s.results = [rel("Show S01E01 English Dub", ["English"]), rel("Show S01E01 Dual Audio")]
         self.make(s).run_once()
         self.assertEqual(s.posts, [("/release", {"guid": "Show S01E01 Dual Audio", "indexerId": 3})])
+        self.assertEqual(len(self.da.jobs()[0]["files"]), 1, "the old file is kept first")
         self.assertEqual(self.sab.added, [])
 
     def test_Second_copy_is_downloaded_checked_placed_and_later_recycled(self):
@@ -249,6 +262,63 @@ class TestDualAudio(Base):
                                        rel("Show S01E01 [English Dub]", ["English"], size=3e8)],
                                       item, "eng", 4e9, **limits)
         self.assertEqual(picked["title"], "Show S01E01 [English Dub]")
+
+    def replaced(self, new_audio, old_audio=("jpn",), subs=("eng",)):
+        """A dual grab, then Sonarr swaps the file for one with `new_audio`."""
+        s = Sonarr()
+        s.results = [rel("Show S01E01 Dual Audio")]
+        da = self.make(s)
+
+        def probe(path):
+            with open(path) as h:
+                new = h.read().startswith("new")
+            return probe_with(new_audio if new else old_audio, subs)(path)
+        da.probe = probe
+        da.run_once()
+        self.episode = os.path.join(self.tmp, "lib", "Show (2020)", "Season 1", "E01.mkv")
+        with open(self.episode, "w") as h:
+            h.write("new file")
+        s.ids[0] = 500
+        s.results = []
+        da.run_once()
+        self.assertEqual(da.jobs(), [])
+        with open(self.episode) as h:
+            return s, da, h.read()
+
+    def test_A_fake_dual_release_is_undone(self):
+        s, da, content = self.replaced(["por", "eng"])          # lost Japanese
+        self.assertEqual(content, "old 1")
+        self.assertEqual(s.deleted, ["/episodefile/500"])
+        self.assertIn(("/command", {"name": "RescanSeries", "seriesId": 7}), s.posts)
+        self.assertEqual([t for t, in da.state.q("SELECT title FROM dual_bad")], ["Show S01E01 Dual Audio"])
+
+    def test_An_old_file_is_still_put_back_after_switching_to_preview(self):
+        s = Sonarr()
+        s.results = [rel("Show S01E01 Dual Audio")]
+        da = self.make(s)
+        da.run_once()
+        episode = os.path.join(self.tmp, "lib", "Show (2020)", "Season 1", "E01.mkv")
+        os.remove(episode)
+        s.audio = []                                        # Sonarr deleted it, nothing came
+        da.cfg["mode"], da.cfg["job_timeout_hours"] = "preview", 0
+        da.run_once()
+        with open(episode) as h:
+            self.assertEqual(h.read(), "old 1")
+
+    def test_A_real_dual_release_keeps_the_old_file_in_the_recycle_folder(self):
+        s, da, content = self.replaced(["jpn", "eng"])
+        self.assertEqual((content, s.deleted), ("new file", []))
+        day = os.path.join(da.cfg["recycle_root"], time.strftime("%Y-%m-%d"))
+        self.assertEqual(os.listdir(day), ["E01.mkv"])
+        self.assertEqual(os.listdir(os.path.join(da.cfg["recycle_root"], "keeping")), [])
+
+    def test_Without_a_way_to_keep_the_old_file_nothing_is_grabbed(self):
+        s = Sonarr()
+        s.results = [rel("Show S01E01 Dual Audio")]
+        da = self.make(s)
+        da.cfg["write_roots"] = {}
+        da.run_once()
+        self.assertEqual((s.posts, da.jobs()), ([], []))
 
     def test_Only_narrows_what_is_searched(self):
         s = Sonarr(audio=["jpn", "jpn"])

@@ -77,6 +77,9 @@ DEFAULTS = {
         "recycle_root": "/second-recycle",
         "recycle_days": 14,            # replaced second copies are kept this long
         "sab_done": "/sab-done",       # SABnzbd's completed folder
+        # Sonarr/Radarr's anime folder -> the same folder, writable, here: an old file
+        # is put back there if a "dual audio" release turns out not to be
+        "write_roots": {"/media/Anime-Show": "/restore/anime-show", "/media/Anime-Movie": "/restore/anime-movie"},
         "category": "arbiter-anime",   # SABnzbd category Sonarr/Radarr do not watch
         "max_active": 3,               # downloads started by Arbiter at once
         "grabs_per_day": 20,

@@ -1,4 +1,4 @@
-# Add-on: the two folders the anime-audio feature ([dualaudio]) needs. Only pass it if you use it:
+# Add-on: the folders the anime-audio feature ([dualaudio]) needs. Only pass it if you use it:
 # docker compose -f arbiter/compose.yaml -f arbiter/compose.dualaudio.yaml up -d
 # (with a local override, add -f arbiter/compose.override.yaml too; keep passing all of them)
 services:
@@ -6,5 +6,8 @@ services:
     volumes:
       # second copies: inside Media so Plex sees them
       - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Second:/second
-      # replaced second copies wait here, outside Plex
+      # the anime libraries again, writable, only to put a replaced file back
+      - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Show:/restore/anime-show
+      - /mnt/user/OnePiece/MediaPlundered/Media/Anime-Movie:/restore/anime-movie
+      # replaced files wait here, outside Plex
       - /mnt/user/OnePiece/MediaPlundered/_anime-second-recycle:/second-recycle

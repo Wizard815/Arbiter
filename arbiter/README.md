@@ -27,6 +27,8 @@ Unmonitored episodes are never searched. Specials are skipped.
 
 To try it on a few episodes first, set `only = ["Title S01E03", "Other title"]`. Nothing else is searched.
 
+**Old files are kept until the new one is checked.** Before Sonarr or Radarr grabs a dual release for Arbiter, Arbiter copies every file it could replace. It then reads the new file's tracks. If a language, the English subtitles or the running time was lost, it deletes the new file, puts the old one back and rescans. Otherwise the old copy stays in the recycle folder for 14 days. If it cannot make the copy, it does not grab. This covers Arbiter's own grabs only, not upgrades Sonarr or Radarr pick by themselves.
+
 **What goes wrong**
 
 - Plex's "Play Version" list does not say which version is English. Check the audio menu after picking one.
@@ -39,7 +41,7 @@ To try it on a few episodes first, set `only = ["Title S01E03", "Other title"]`.
 
 1. Make the folders `Media/Anime-Second/shows`, `Media/Anime-Second/movies` and `_anime-second-recycle` (owner nobody:users).
 2. SABnzbd: add the category `arbiter-anime`, with no script.
-3. Recreate the container with the add-on file, which mounts the two folders:
+3. Recreate the container with the add-on file, which mounts the two folders and the writable anime libraries:
    `docker compose -f arbiter/compose.yaml -f arbiter/compose.dualaudio.yaml up -d` (add `-f arbiter/compose.override.yaml` if you have one). Pass the add-on file on every later `up`, or the mounts go away.
 4. Set `enabled = true`, `mode = "report"`, restart, and read the counts on the status page. `docker exec arbiter python -m arbiter --audio-report` prints the list.
 5. Set `mode = "preview"` for a day and read the "would grab" lines.

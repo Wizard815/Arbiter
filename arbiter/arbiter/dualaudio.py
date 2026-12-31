@@ -14,6 +14,11 @@ ffprobe, and put in a second folder that Plex reads as another version of the
 same episode. Sonarr and Radarr never see that folder. When the main file
 later has both languages, the second copy is moved to a recycle folder.
 
+Names lie ("DUAL" is often Portuguese plus Japanese) and Sonarr/Radarr delete
+the file they replace. So before Arbiter has them grab anything, it keeps a
+copy of every file that release could replace, reads the new file's real
+tracks, and puts the old one back if something was lost.
+
 Unmonitored episodes are never searched: that is how one is left alone."""
 import json
 import logging
@@ -118,6 +123,7 @@ class DualAudio:
         self.free = free or (lambda p: shutil.disk_usage(p).free)
         self.summary = {}
         self.failed = set()
+        self.items = []
         for sql in SCHEMA:
             state.q(sql)
 
@@ -156,6 +162,7 @@ class DualAudio:
                     "season": e["seasonNumber"], "episode": e["episodeNumber"], "title": s["title"],
                     "name": e.get("title"), "folder": os.path.basename(s["path"].rstrip("/")),
                     "wanted": bool(s.get("monitored", True) and e.get("monitored")),
+                    "path": f.get("path"), "size": f.get("size") or 0,
                     "aired": when(e.get("airDateUtc")), "file_id": f["id"], "langs": langs_of(info),
                     "runtime": clock_seconds(info.get("runTime"))})
         return out
@@ -171,6 +178,7 @@ class DualAudio:
             out.append({
                 "key": "movie:%d" % m["id"], "app": "radarr", "arr_id": m["id"], "title": m["title"],
                 "year": m.get("year"), "folder": os.path.basename(m["path"].rstrip("/")),
+                "path": f.get("path"), "size": f.get("size") or 0,
                 "wanted": bool(m.get("monitored")), "aired": when(m.get("digitalRelease") or m.get("inCinemas")),
                 "file_id": f.get("id"), "langs": langs_of(info), "runtime": clock_seconds(info.get("runTime"))})
         return out
@@ -227,6 +235,105 @@ class DualAudio:
             if age > keep:
                 shutil.rmtree(os.path.join(root, day), ignore_errors=True)
 
+    # keeping what a grab may replace ---------------------------------------
+    def local(self, app_path):
+        """Sonarr/Radarr's path -> the same file where Arbiter may write."""
+        for app_root, mine in self.cfg["write_roots"].items():
+            if (app_path or "").startswith(app_root.rstrip("/") + "/"):
+                return mine.rstrip("/") + app_path[len(app_root.rstrip("/")):]
+        return None
+
+    def keep(self, files):
+        """Copy each file (and its subtitles) aside; -> job entries. Raises when
+        that is not possible, and then nothing may be grabbed."""
+        folder = os.path.join(self.cfg["recycle_root"], "keeping", "%d" % (time.time() * 1000))
+        out = {}
+        try:
+            for n, item in enumerate(files):
+                if item["path"] in out:                  # one file, two episodes
+                    out[item["path"]]["keys"].append(item["key"])
+                    continue
+                source = self.local(item["path"])
+                if not source or not os.path.isfile(source):
+                    raise OSError("cannot read %s (is the add-on compose file in use?)" % item["path"])
+                if not os.access(os.path.dirname(source), os.W_OK):
+                    raise OSError("cannot write next to %s, so it could not be put back" % item["path"])
+                dest = os.path.join(folder, str(n))
+                os.makedirs(dest, exist_ok=True)
+                names = [source] + [p for p, _, _ in tracks.sidecars(source)]
+                for name in names:
+                    shutil.copy2(name, os.path.join(dest, os.path.basename(name)))
+                if os.path.getsize(os.path.join(dest, os.path.basename(source))) != os.path.getsize(source):
+                    raise OSError("the copy of %s is incomplete" % item["path"])
+                out[item["path"]] = {"keys": [item["key"]], "file_id": item["file_id"], "path": item["path"],
+                                     "kept": dest, "arr_id": item["arr_id"], "series_id": item.get("series_id"),
+                                     "size": os.path.getsize(source), "title": item["title"]}
+        except OSError:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        return list(out.values())
+
+    def _release(self, entry):
+        """The old file is no longer needed: recycle it (purged after recycle_days)."""
+        day = os.path.join(self.cfg["recycle_root"], time.strftime("%Y-%m-%d"))
+        os.makedirs(day, exist_ok=True)
+        for name in os.listdir(entry["kept"]):
+            shutil.move(os.path.join(entry["kept"], name), os.path.join(day, name))
+        self._drop(entry)
+
+    def _drop(self, entry):
+        shutil.rmtree(entry["kept"], ignore_errors=True)
+        try:
+            os.rmdir(os.path.dirname(entry["kept"]))
+        except OSError:
+            pass                                        # other files of the same grab
+
+    def inspect_copy(self, path):
+        """-> (audio languages, has full English subtitles, seconds)."""
+        info = self.probe(path)
+        audio, subs = tracks.embedded(info.get("streams") or [])
+        english = any(l == "eng" and not forced for l, forced, *_ in subs) \
+            or any(l in ("eng", "und") and not forced for _, l, forced in tracks.sidecars(path))
+        return {l for l, _ in audio}, english, float((info.get("format") or {}).get("duration") or 0)
+
+    def verdict(self, entry, new_path):
+        """'good', 'same' (nothing gained, nothing lost) or why the old file must come back."""
+        old = os.path.join(entry["kept"], os.path.basename(entry["path"]))
+        try:
+            had, had_subs, had_seconds = self.inspect_copy(old)
+            got, subs, seconds = self.inspect_copy(new_path)
+        except (ValueError, OSError, subprocess.SubprocessError) as e:
+            return "the new file cannot be read: %s" % e
+        lost = (had & WANT) - got
+        if lost:
+            return "the new file lost %s audio" % " and ".join(NAMES[l] for l in sorted(lost))
+        if had_seconds and abs(seconds - had_seconds) > max(90, had_seconds * 0.08):
+            return "the new file has another length (%d min, was %d)" % (seconds / 60, had_seconds / 60)
+        if had_subs and not subs and "eng" not in had:
+            return "the new file lost the English subtitles"
+        return "good" if WANT <= got else "same"
+
+    def restore(self, app, entry, new_id):
+        """Put a kept file back and have Sonarr/Radarr read it again."""
+        arr, target = self.apps[app], self.local(entry["path"])
+        if new_id:
+            arr.delete("/%s/%d" % ("episodefile" if app == "sonarr" else "moviefile", new_id))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        for name in os.listdir(entry["kept"]):
+            to = os.path.join(os.path.dirname(target), name)
+            shutil.copy2(os.path.join(entry["kept"], name), to + ".partial")
+            os.replace(to + ".partial", to)
+            try:
+                os.chown(to, self.cfg.get("uid", 99), self.cfg.get("gid", 100))
+                os.chmod(to, 0o666)
+            except OSError:
+                pass
+        if app == "sonarr":
+            arr.post("/command", {"name": "RescanSeries", "seriesId": entry["series_id"]})
+        else:
+            arr.post("/command", {"name": "RescanMovie", "movieId": entry["arr_id"]})
+        self._drop(entry)
+
     # jobs -----------------------------------------------------------------
     def jobs(self):
         return [dict(json.loads(d), id=i, started=t)
@@ -255,14 +362,7 @@ class DualAudio:
         for job in jobs:
             old = time.time() - job["started"] > timeout
             if job["kind"] == "dual":                    # Sonarr/Radarr import it; watch the files change
-                now = [(by_key.get(w["key"]), w) for w in job["items"]]
-                if all(i and i["langs"] and WANT <= i["langs"] for i, _ in now):
-                    self._end_job(job)
-                elif any(i and i["file_id"] != w["file_id"] and i["langs"] and not WANT <= i["langs"] for i, w in now) \
-                        and len(job["items"]) == 1:
-                    self._end_job(job, "imported file does not have both languages")
-                elif old:
-                    self._end_job(job, "no dual-audio file arrived")
+                self._check_dual(job, by_key, old)
                 continue
             slot = history.get(job["nzo"])
             if slot and slot.get("status") == "Completed":
@@ -271,6 +371,55 @@ class DualAudio:
                 self._end_job(job, "download failed: %s" % slot.get("fail_message"))
             elif old:
                 self._end_job(job, "download did not finish")
+
+    def _check_dual(self, job, by_key, old):
+        """Judge every file the grab replaced; give up waiting after job_timeout_hours."""
+        waiting, bad = [], job.get("bad")
+        for entry in job.get("files", []):
+            item = next((by_key[k] for k in entry["keys"] if k in by_key), None)
+            target = self.local(entry["path"])
+            if item and item["file_id"] != entry["file_id"]:
+                new = self.local(item["path"])
+                why = self.verdict(entry, new) if new and os.path.isfile(new) else None
+                if why is None:                          # still being moved
+                    why = "the new file is missing" if old else None
+                    if not why:
+                        waiting.append(entry)
+                        continue
+                if why in ("good", "same"):
+                    if why == "same":
+                        bad = bad or "the new file still lacks a language"
+                    self._release(entry)
+                    continue
+                if self._try_restore(job["app"], entry, item["file_id"], why):
+                    bad = bad or why
+                else:
+                    entry["restoring"] = True            # try again next run, without waiting
+                    waiting.append(entry)
+            elif not old and not entry.get("restoring"):
+                waiting.append(entry)
+            elif target and os.path.isfile(target) and os.path.getsize(target) == entry["size"]:
+                self._drop(entry)                        # never replaced: the original is where it was
+                bad = bad or "no dual-audio file arrived"
+            elif not self._try_restore(job["app"], entry, None, "the old file is gone and nothing replaced it"):
+                waiting.append(entry)
+        if waiting:
+            data = {k: v for k, v in job.items() if k not in ("id", "started")}
+            data.update(files=waiting, bad=bad)
+            self.state.q("UPDATE dual_jobs SET data=? WHERE id=?", (json.dumps(data), job["id"]))
+        else:
+            self._end_job(job, bad)
+
+    def _try_restore(self, app, entry, new_id, why):
+        try:
+            self.restore(app, entry, new_id)
+        except Exception as e:
+            log.error("could not restore %s: %s", entry["path"], e)
+            self.state.event("dualaudio", "COULD NOT restore %s, the old file is in %s: %s"
+                             % (entry["path"], entry["kept"], e))
+            return False
+        self.state.event("dualaudio", "put the old %s back: %s" % (os.path.basename(entry["path"]), why))
+        return True
 
     def locate(self, storage):
         """SABnzbd's path for a finished job -> the same folder under sab_done."""
@@ -497,13 +646,25 @@ class DualAudio:
                 handled |= {i["key"] for i in mine}
         return slots, handled
 
+    def covered(self, r, item):
+        """Every file a dual release could replace, not only the ones being looked for."""
+        if not r.get("fullSeason"):
+            return [item]
+        return [i for i in self.items if i["app"] == item["app"] and releases.covers(r, i)]
+
     def _grab(self, app, r, lang, items, pack):
         title, size = r["title"], r.get("size") or 0
         what = "%s for %s%s" % (title, items[0]["title"], " (%d episodes)" % len(items) if pack else "")
         if self.mode != "fetch":
             self.state.event("dualaudio", "would grab (%s, %.1f GB): %s" % (lang, size / 1e9, what))
             return True
+        files = self.covered(r, items[0]) if lang == "dual" else []
+        old_size = sum(f["size"] for f in files)
         why = self.room_for(size)
+        if not why and lang == "dual" and (not os.path.isdir(self.cfg["recycle_root"])
+                                           or self.free(self.cfg["recycle_root"]) - old_size
+                                           < float(self.cfg["min_free_gb"]) * 1e9):
+            why = "no room to keep the old file in %s" % self.cfg["recycle_root"]
         if not why and lang != "dual":
             total = self.state.q("SELECT COALESCE(SUM(size),0) FROM dual_second", one=True)[0]
             if total + size > float(self.cfg["max_second_total_gb"]) * 1e9:
@@ -513,6 +674,13 @@ class DualAudio:
             return False
         job = {"kind": "dual" if lang == "dual" else "second", "app": app, "release": title, "lang": lang,
                "pack": pack, "items": [{"key": i["key"], "file_id": i["file_id"]} for i in items]}
+        if lang == "dual":
+            try:
+                job["files"] = self.keep(files)
+            except OSError as e:
+                self.failed |= {i["key"] for i in items}
+                self.state.event("dualaudio", "not grabbing %s: %s" % (title, e))
+                return False
         try:
             if lang == "dual":
                 self.apps[app].post("/release", {"guid": r["guid"], "indexerId": r["indexerId"]})
@@ -522,6 +690,8 @@ class DualAudio:
         except Exception as e:
             # the indexer or app said no this time: the release itself is not known to be bad
             self.failed |= {i["key"] for i in items}
+            for entry in job.get("files", []):
+                self._drop(entry)
             self.state.event("dualaudio", "could not grab %s: %s" % (title, e))
             log.warning("grab failed: %s: %s", title, e)
             return False
@@ -562,9 +732,9 @@ class DualAudio:
         return counts
 
     def run_once(self):
-        items = self.scan()
+        items = self.items = self.scan()
+        self.check_jobs(items)          # in every mode: an old file may be waiting to be put back
         if self.mode == "fetch":
-            self.check_jobs(items)
             self.retire(items)
             self.purge_recycle()
         counts = self.report(items)
