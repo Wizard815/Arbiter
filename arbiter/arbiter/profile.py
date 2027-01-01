@@ -86,7 +86,9 @@ DEFAULTS = {
         "grabs_per_day": 20,
         "searches_per_run": 5,
         "searches_per_day": 40,        # each one asks every indexer
-        "season_search_from": 3,       # this many gaps in a season: one season search (packs)
+        "season_search": False,        # season packs. Off: for anime Sonarr asks every indexer once per
+                                       # episode, which took over 10 minutes and hundreds of requests
+        "season_search_from": 3,       # with it on: gaps in a season before one season search
         "recheck_days": 14,            # nothing found: look again after this
         "new_days": 90,                # aired this recently, dubs are still coming:
         "new_recheck_days": 3,
