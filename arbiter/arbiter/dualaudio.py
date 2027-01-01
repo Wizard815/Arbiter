@@ -30,7 +30,7 @@ import time
 from datetime import datetime, timezone
 
 from . import releases, tracks
-from .clients import fetch
+from .clients import ApiError, fetch
 
 log = logging.getLogger("arbiter.dualaudio")
 
@@ -634,7 +634,7 @@ class DualAudio:
                 season = [i for i in todo if i["app"] == "sonarr" and i["series_id"] == item["series_id"]
                           and i["season"] == item["season"] and i["key"] not in done]
                 key = "season:%d:%d" % (item["series_id"], item["season"])
-                if len(season) >= int(self.cfg["season_search_from"]) \
+                if self.cfg.get("season_search") and len(season) >= int(self.cfg["season_search_from"]) \
                         and self.due(key, self.waiting()):
                     group, season_key = season, key
                     path = "/release?seriesId=%d&seasonNumber=%d" % (item["series_id"], item["season"])
@@ -644,7 +644,17 @@ class DualAudio:
                 path = "/release?movieId=%d" % item["arr_id"]
             searches += 1
             self.state.q("INSERT INTO dual_log VALUES(?, 'search')", (time.time(),))
-            results = self.apps[item["app"]].search(path)
+            try:
+                results = self.apps[item["app"]].search(path)
+            except ApiError as e:
+                # one slow or broken search must not stop the others, or be first again next run
+                keys = [i["key"] for i in group] if season_key else [item["key"]]
+                for key in keys + ([season_key] if season_key else []):
+                    self.stamp(key, item["aired"], failed=True)
+                done |= set(keys)
+                self.state.event("dualaudio", "search failed for %s: %s" % (item["title"], e))
+                log.warning("search failed for %s: %s", item["title"], e)
+                continue
             self.failed = set()
             slots, handled = self._choose(group, results, copies, slots)
             done |= handled

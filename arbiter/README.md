@@ -25,6 +25,8 @@ inside its limits. One profile file (`data/profile.toml`, see
 
 Unmonitored episodes are never searched. Specials are skipped.
 
+Episodes are searched one at a time. `season_search = true` also looks for season packs, but for anime one season search can run past 10 minutes and use hundreds of indexer requests.
+
 To try it on a few episodes first, set `only = ["Title S01E03", "Other title"]`. Nothing else is searched.
 
 **Old files are kept until the new one is checked.** Before Sonarr or Radarr grabs a dual release for Arbiter, Arbiter copies every file it could replace. It then reads the new file's tracks. Unless the new file has both English and Japanese, keeps the English subtitles and runs the same length, it deletes the new file, puts the old one back, rescans and sets the old quality label again. This also catches the file Sonarr grabs by itself when Arbiter's pick fails. Otherwise the old copy stays in the recycle folder for 14 days. If it cannot make the copy, it does not grab. This covers Arbiter's own grabs only, not upgrades Sonarr or Radarr pick by themselves.

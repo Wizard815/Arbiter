@@ -10,6 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
 from arbiter import releases  # noqa: E402
+from arbiter.clients import ApiError  # noqa: E402
 from arbiter.dualaudio import DualAudio, langs_of  # noqa: E402
 from arbiter.profile import DEFAULTS  # noqa: E402
 from arbiter.state import State  # noqa: E402
@@ -237,7 +238,7 @@ class TestDualAudio(Base):
     def test_Season_pack_keeps_only_the_missing_episodes(self):
         s = Sonarr(audio=["jpn", "jpn", "jpn", "jpn/eng"])
         s.results = [rel("Show S01 English Dub", ["English"], eps=(), full=True, size=6e9)]
-        da = self.make(s)
+        da = self.make(s, season_search=True)
         da.run_once()
         self.assertEqual(len(self.sab.added), 1)
         self.finish_download(["Show.S01E%02d.mkv" % n for n in range(1, 5)])
@@ -356,6 +357,21 @@ class TestDualAudio(Base):
         da.cfg["write_roots"] = {}
         da.run_once()
         self.assertEqual((s.posts, da.jobs()), ([], []))
+
+    def test_A_failed_search_moves_on_and_is_not_first_again(self):
+        s = Sonarr(audio=["jpn", "jpn", "jpn"])
+        da = self.make(s)
+
+        def search(path):
+            s.searches.append(path)
+            if path.endswith("=200"):
+                raise ApiError("timed out")
+            return []
+        s.search = search
+        da.run_once()
+        self.assertEqual(s.searches, ["/release?episodeId=%d" % n for n in (200, 201, 202)])
+        da.run_once()
+        self.assertEqual(len(s.searches), 3)
 
     def test_Only_narrows_what_is_searched(self):
         s = Sonarr(audio=["jpn", "jpn"])
