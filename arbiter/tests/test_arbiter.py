@@ -264,6 +264,41 @@ class TranscodeTests(unittest.TestCase):
                                        "disposition": {"attached_pic": 1}},
                                       {"codec_type": "video", "codec_name": "h264"}]), "h264")
 
+    def test_Records_of_gone_files_do_not_block_the_queue(self):
+        import tempfile
+        from arbiter.scanner import Scanner
+        from arbiter.state import State
+        from arbiter import profile as profmod
+        d = tempfile.mkdtemp()
+        st = State(d)
+        root = os.path.join(d, "movie")
+        os.makedirs(root)
+        for i in range(20):                              # gone, and biggest, so they come first
+            gone = os.path.join(root, "gone%d.mkv" % i)
+            st.record_file(gone, 100, 1, "clean", "")
+            st.set_codec(gone, "h264")
+        here = os.path.join(root, "here.mkv")
+        open(here, "w").close()
+        st.record_file(here, 1, 1, "clean", "")
+        st.set_codec(here, "h264")
+
+        class FakeUnmanic:
+            queued = []
+            def pending_count(self, lib):
+                return 0
+            def queue(self, path, lib):
+                self.queued.append(path)
+
+        prof = profmod._merge(profmod.copy.deepcopy(profmod.DEFAULTS), {"transcode": {
+            "enabled": True, "max_pending": 1, "max_per_day": 5, "libraries": {root: 6}}})
+        u = FakeUnmanic()
+        sc = Scanner(prof, st, u, lambda: True)
+        sc.feed_transcode()
+        self.assertEqual(u.queued, [here])
+        sent = st.q("SELECT COUNT(*) FROM files WHERE transcode_at > ?", (time.time() - 86400,), one=True)[0]
+        self.assertEqual(sent, 1)                        # gone files do not use up the daily limit
+        self.assertEqual(sc.existing("SELECT path FROM files WHERE status='clean' ORDER BY size DESC", 1), [here])
+
 
 class TestRepairRetry(unittest.TestCase):
     def test_Dropped_or_failed_repair_is_queued_again_then_given_up(self):
