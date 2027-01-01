@@ -9,6 +9,7 @@ import time
 
 from . import VERSION, governor, metrics, profile, state as state_mod, web
 from .audit import Auditor
+from .dualaudio import DualAudio
 from .clients import Arr, Sabnzbd, Seerr, Unmanic, read_key
 from .fastlane import FastLane
 from .sabclean import SabClean
@@ -44,6 +45,7 @@ class Arbiter:
         self.scanner = Scanner(prof, self.state, self.unmanic, self.scan_gate, self.redownloader)
         self.auditor = Auditor(prof, self.state, self.apps)
         self.fastlane = FastLane(prof["fastlane"], self.apps, self.state)
+        self.dualaudio = DualAudio(prof, self.state, self.apps)
         self.sabclean = SabClean(prof["sabclean"], self.apps.get("sabnzbd"), self.apps, self.state)
 
     def scan_gate(self):
@@ -130,6 +132,15 @@ class Arbiter:
             self.auditor.run_once()
             self.stop.wait(float(self.p["audit"]["interval_hours"]) * 3600)
 
+    def dualaudio_loop(self):
+        self.stop.wait(120)
+        while not self.stop.is_set():
+            try:
+                self.dualaudio.run_once()
+            except Exception as e:
+                log.warning("dual-audio run failed: %s", e)
+            self.stop.wait(float(self.p["dualaudio"]["interval_minutes"]) * 60)
+
     def sabclean_loop(self):
         self.stop.wait(300)
         while not self.stop.is_set():
@@ -189,7 +200,9 @@ class Arbiter:
                      "current": [os.path.basename(x) for x in self.scanner.progress["current"]]},
             "audit": {"last_run": self.auditor.last_run, "summary": self.auditor.last_summary,
                       "action": self.p["audit"]["action"]},
-            "findings": self.state.open_findings(200),
+            "dualaudio": {"enabled": self.dualaudio.enabled(), "mode": self.dualaudio.mode,
+                          "counts": self.dualaudio.summary},
+            "findings": self.state.open_findings(1000),
             "events": self.state.recent_events(40),
         }
 
@@ -202,6 +215,8 @@ class Arbiter:
             threads.append(threading.Thread(target=self.scanner.run, name="scanner", daemon=True))
         if self.p["audit"]["enabled"]:
             threads.append(threading.Thread(target=self.audit_loop, name="audit", daemon=True))
+        if self.dualaudio.enabled():
+            threads.append(threading.Thread(target=self.dualaudio_loop, name="dualaudio", daemon=True))
         if self.sabclean.enabled():
             threads.append(threading.Thread(target=self.sabclean_loop, name="sabclean", daemon=True))
         for t in threads:
@@ -215,10 +230,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="arbiter")
     ap.add_argument("--profile", default=os.environ.get("ARBITER_PROFILE", "/config/profile.toml"))
     ap.add_argument("--audit-once", action="store_true", help="run one audit, print it and exit")
+    ap.add_argument("--audio-report", action="store_true",
+                    help="list anime missing Japanese or English audio and exit (grabs nothing)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s", stream=sys.stdout)
     prof = profile.load(args.profile)
     a = Arbiter(prof)
+    if args.audio_report:
+        print(a.dualaudio.report(a.dualaudio.scan()))
+        for f in a.state.open_findings(2000):
+            if f["source"] == "dualaudio":
+                print("%s | %s" % (f["title"], f["detail"]))
+        return 0
     if args.audit_once:
         print(a.auditor.run_once())
         for f in a.state.open_findings():

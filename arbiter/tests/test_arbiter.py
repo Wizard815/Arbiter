@@ -177,6 +177,53 @@ class TestRedownload(unittest.TestCase):
 
 
 
+class TestNeverLoseAPlayableFile(unittest.TestCase):
+    def test_The_file_is_copied_before_the_app_deletes_it(self):
+        import tempfile
+        from arbiter.redownload import Redownloader
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "show", "Lost", "a.mkv")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as h:
+            h.write("episode")
+        deleted = []
+
+        class Sonarr:
+            def get(self, p):
+                if p == "/series":
+                    return [{"id": 1, "title": "Lost", "path": "/media/Show/Lost"}]
+                if p.startswith("/episodefile"):
+                    return [{"id": 5, "path": "/media/Show/Lost/a.mkv"}]
+                return []
+
+            def delete(self, p):
+                deleted.append(p)
+
+        class S:
+            def event(self, *a):
+                pass
+        prof = {"audit": {"local_roots": {"/media/Show": os.path.join(d, "show")},
+                          "roots": {"sonarr": {"live": "/media/Show"}}},
+                "redownload": {"keep_root": os.path.join(d, "keep")}}
+        r = Redownloader(prof, S(), {"sonarr": Sonarr()})
+        with self.assertRaises(RuntimeError):
+            r.replace(path)
+        self.assertEqual(deleted, [])
+        os.makedirs(os.path.join(d, "keep"))
+        r.replace(path)
+        self.assertEqual(deleted, ["/episodefile/5"])
+        kept = [os.path.join(a, f) for a, _, fs in os.walk(os.path.join(d, "keep")) for f in fs]
+        self.assertEqual([os.path.basename(k) for k in kept], ["a.mkv"])
+
+    def test_A_mark_from_before_the_file_was_replaced_is_stale(self):
+        from arbiter.scanner import repaired_this
+        day = 86400
+        now = 100 * day
+        self.assertTrue(repaired_this(mtime=now - 3600, queued_at=now - 7200, now=now))     # repair rewrote it
+        self.assertFalse(repaired_this(mtime=now - 2 * day, queued_at=now - 11 * day, now=now))  # replaced since
+        self.assertFalse(repaired_this(mtime=now - 40 * day, queued_at=now - 34 * day, now=now))  # long ago
+
+
 class TranscodeTests(unittest.TestCase):
     def test_H264_goes_to_its_own_library_within_limits(self):
         import tempfile

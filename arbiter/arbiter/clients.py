@@ -4,6 +4,9 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+
+from . import VERSION
 
 
 class ApiError(Exception):
@@ -30,6 +33,20 @@ def _call(method, url, body=None, headers=None, timeout=60):
         return json.loads(raw)
     except ValueError:
         return {"raw": raw[:300].decode(errors="replace")}
+
+
+def fetch(url, timeout=120, limit=50 << 20):
+    """A file's bytes (an NZB). The URL can carry a key, so it never reaches the error."""
+    try:
+        # indexers answer 403 to Python's default client name
+        req = urllib.request.Request(url, headers={"User-Agent": "Arbiter/%s" % VERSION})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read(limit + 1)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise ApiError("download from %s failed: %s" % (url.split("?")[0], getattr(e, "reason", e))) from None
+    if len(raw) > limit or b"<nzb" not in raw[:4096]:
+        raise ApiError("download from %s is not an NZB" % url.split("?")[0])
+    return raw
 
 
 def read_key(path):
@@ -141,6 +158,13 @@ class Arr:
     def delete(self, path):
         return _call("DELETE", self.base + path, headers=self.h, timeout=120)
 
+    def search(self, path):
+        """Interactive search: asks every indexer and only lists; nothing is grabbed."""
+        return _call("GET", self.base + path, headers=self.h, timeout=600)
+
+    def parse(self, title):
+        return self.get("/parse?" + urllib.parse.urlencode({"title": title}))
+
 
 class Seerr:
     def __init__(self, url, key):
@@ -159,6 +183,26 @@ class Sabnzbd:
     def api(self, **params):
         params.update(output="json", apikey=self.key)
         return _call("GET", self.base + "?" + urllib.parse.urlencode(params))
+
+    def add_nzb(self, data, name, category):
+        """Upload an NZB; -> its job id."""
+        boundary = uuid.uuid4().hex
+        fields = {"mode": "addfile", "output": "json", "apikey": self.key, "cat": category, "nzbname": name}
+        body = b"".join(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v))
+                        .encode() for k, v in fields.items())
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"name\"; filename=\"%s.nzb\"\r\n"
+                 "Content-Type: application/x-nzb\r\n\r\n" % (boundary, name)).encode()
+        body += data + ("\r\n--%s--\r\n" % boundary).encode()
+        req = urllib.request.Request(self.base, data=body, method="POST",
+                                     headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                reply = json.loads(r.read())
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise ApiError("SABnzbd addfile failed: %s" % e) from None
+        if not reply.get("status") or not reply.get("nzo_ids"):
+            raise ApiError("SABnzbd did not take the NZB: %s" % reply.get("error", reply))
+        return reply["nzo_ids"][0]
 
     def bump(self, nzo_id):
         """High priority and the top of the queue."""

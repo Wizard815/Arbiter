@@ -2,10 +2,14 @@
 
 When a file is still damaged after its repair, Arbiter asks the app that
 owns it (Sonarr or Radarr) to delete it and search for a new copy. The app
-does the delete itself, so its recycle bin and history apply, and the new
-download lands through the normal import. `max_per_day` caps how many files
-this can remove in a day."""
+does the delete itself, so its history applies, and the new download lands
+through the normal import. A damaged file often still plays, and the app may
+have no recycle bin, so the file is copied to `keep_root` first; without that
+copy nothing is deleted. `max_per_day` caps how many files this can remove in
+a day."""
 import logging
+import os
+import shutil
 import time
 
 
@@ -47,6 +51,19 @@ class Redownloader:
                     return app
         return None
 
+    def keep(self, path):
+        """Copy the file aside before the app deletes it."""
+        root = self.cfg.get("keep_root", "/second-recycle")
+        if not os.path.isdir(root):
+            raise RuntimeError("%s is not mounted, so there is nowhere to keep the old file" % root)
+        folder = os.path.join(root, time.strftime("%Y-%m-%d"), "redownload-%d" % (time.time() * 1000))
+        os.makedirs(folder)
+        dest = os.path.join(folder, os.path.basename(path))
+        shutil.copy2(path, dest)
+        if os.path.getsize(dest) != os.path.getsize(path):
+            raise RuntimeError("the copy of %s is incomplete" % path)
+        return dest
+
     def replace(self, path):
         """Delete one file through its app and search again. Returns a note."""
         app_path = to_app_path(path, self.local_roots)
@@ -63,6 +80,7 @@ class Redownloader:
             if not files:
                 raise Untracked("Sonarr does not know this file")
             fid = files[0]["id"]
+            self.keep(path)
             eps = [e["id"] for e in arr.get("/episode?seriesId=%d" % sid) if e.get("episodeFileId") == fid]
             arr.delete("/episodefile/%d" % fid)
             if eps:
@@ -73,6 +91,7 @@ class Redownloader:
             if not movies:
                 raise Untracked("Radarr does not know this file")
             m = movies[0]
+            self.keep(path)
             arr.delete("/moviefile/%d" % m["movieFile"]["id"])
             arr.post("/command", {"name": "MoviesSearch", "movieIds": [m["id"]]})
             note = "%s: deleted, searching" % m["title"]

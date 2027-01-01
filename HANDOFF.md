@@ -9,10 +9,11 @@ Unmanic plugins and helpers that find and fix broken media.
 - Handoff share: `threads/anime-english-audio.md`.
 
 ## Where things stand
-- PR 1 (governor fixes) and PR 2 (webhooks and a fast lane) are open.
+- PR 1 (governor fixes) and PR 2 (webhooks and a fast lane) are merged.
+- Anime dual audio (`[dualaudio]`, 2026-12-31) is built and tested against fakes only. It is off until the steps in `arbiter/README.md` are done on the server.
 
 ## Next steps
-- Review PR 1, then PR 2.
+- Turn on anime dual audio in `report` mode, then `preview`, then `fetch`.
 
 ## Build and check
 - See `README.md`; `./build.sh` makes the plugin zip.

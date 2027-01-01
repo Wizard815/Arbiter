@@ -26,12 +26,13 @@ td,th{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;verti
 <div class="grid" style="margin-top:14px" id="meters"></div>
 <h2>Unmanic workers</h2><div class="wrap"><table><thead><tr><th>Worker</th><th>State</th><th>File</th></tr></thead><tbody id="workers"></tbody></table></div>
 <h2>Library</h2><div class="grid" id="lib"></div>
+<h2>Anime audio</h2><div class="grid" id="audio"></div>
 <h2>Findings</h2><div class="wrap"><table><thead><tr><th>Severity</th><th>What</th><th>Detail</th><th>From</th></tr></thead><tbody id="findings"></tbody></table></div>
 <h2>Recent activity</h2><div class="wrap"><table><tbody id="events"></tbody></table></div>
 </main><script>
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
 function meter(name,val,limit,unit){const c=el('div','card');c.append(el('div','mut',name));
- c.append(el('div','big',val==null?'n/a':val.toFixed(0)+(unit||'%')));if(limit!=null){c.append(el('div','mut','limit '+limit+(unit||'%')));
+ c.append(el('div','big',val==null?'n/a':val.toFixed(0)+(unit??'%')));if(limit!=null){c.append(el('div','mut','limit '+limit+(unit||'%')));
  const b=el('div','bar'),i=el('i'),m=el('b');i.style.width=Math.min(100,val||0)+'%';if(val>limit)i.style.background='var(--bad)';m.style.left=limit+'%';b.append(i,m);c.append(b)}return c}
 async function tick(){try{const s=await (await fetch('status')).json();
  document.getElementById('sub').textContent='Profile '+s.profile+' · '+s.governor.note+' · updated '+new Date(s.time*1000).toLocaleTimeString();
@@ -42,6 +43,8 @@ async function tick(){try{const s=await (await fetch('status')).json();
   r.insertCell().textContent=w.name;r.insertCell().textContent=w.paused?(w.by_arbiter?'paused by Arbiter':'paused'):(w.idle?'idle':'working');r.insertCell().textContent=w.file||''}
  const L=document.getElementById('lib');L.replaceChildren();for(const [k,v] of Object.entries(s.scan.counts))L.append(meter(k,v,null,''));
  L.append(meter('checked this pass',s.scan.progress.checked,null,''));
+ const A=document.getElementById('audio');A.replaceChildren();const d=s.dualaudio;
+ if(!d.enabled)A.append(el('div','mut','Off'));else for(const [k,v] of Object.entries(d.counts))A.append(meter(k.replaceAll('_',' '),v,null,''));
  const F=document.getElementById('findings');F.replaceChildren();for(const f of s.findings){const r=F.insertRow();
   const p=el('span','pill '+f.severity,f.severity);r.insertCell().append(p);r.insertCell().textContent=f.title;r.insertCell().textContent=f.detail;r.insertCell().textContent=f.source}
  if(!s.findings.length){const r=F.insertRow(),c=r.insertCell();c.colSpan=4;c.textContent='Nothing to report.'}
