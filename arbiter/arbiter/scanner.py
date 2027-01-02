@@ -287,16 +287,14 @@ class Scanner:
             return
         # a damaged file goes to Media Doctor once; if it is still damaged when
         # checked again, the finding says it needs a redownload instead
-        todo = [r[0] for r in self.state.q(
-            "SELECT path FROM files WHERE status='damaged' AND queued_at IS NULL "
-            "ORDER BY checked_at LIMIT ?", (room,))]
+        # records of files that are gone must not fill the limit, so filter before cutting to size
+        todo = self.existing(
+            "SELECT path FROM files WHERE status='damaged' AND queued_at IS NULL ORDER BY checked_at", room)
         if len(todo) < room and self.deep_budget() > 0:
             n = min(room - len(todo), self.deep_budget())
-            todo += [r[0] for r in self.state.q(
-                "SELECT path FROM files WHERE status='clean' ORDER BY COALESCE(deep_at,0), checked_at LIMIT ?", (n,))]
+            todo += self.existing(
+                "SELECT path FROM files WHERE status='clean' ORDER BY COALESCE(deep_at,0), checked_at", n)
         for path in todo:
-            if not os.path.exists(path):
-                continue
             try:
                 self.unmanic.queue(path, lib)
                 row = self.state.file_row(path)
@@ -307,6 +305,16 @@ class Scanner:
                 # "already exists" is fine; anything else is logged
                 if "already exists" not in str(e):
                     log.warning("could not queue %s: %s", path, e)
+
+    def existing(self, sql, n):
+        """The first n paths from the query that are still on disk."""
+        out = []
+        for (path,) in self.state.q(sql):
+            if len(out) >= n:
+                break
+            if os.path.exists(path):
+                out.append(path)
+        return out
 
     def transcode_library(self, path):
         for root, lib in self.t_libs:
@@ -333,14 +341,20 @@ class Scanner:
         dv = " OR dv=1" if self.t.get("dolby_vision") else ""  # Dolby Vision goes to HEVC without DV
         rows = self.state.q(
             "SELECT path FROM files WHERE status IN ('clean','no_audio') AND (lower(vcodec) IN (%s)%s) "
-            "AND COALESCE(transcode_at,0) < ? ORDER BY COALESCE(transcode_at,0), size DESC LIMIT ?" % (marks, dv),
-            (*self.t_codecs, retry, room * 3))
+            "AND COALESCE(transcode_at,0) < ? ORDER BY COALESCE(transcode_at,0), size DESC" % (marks, dv),
+            (*self.t_codecs, retry))
         sent = 0
         for (path,) in rows:
             if sent >= room:
                 break
             lib = self.transcode_library(path)
-            if lib is None or not os.path.exists(path):
+            if lib is None:
+                continue
+            if not os.path.exists(path):
+                # move a gone file to the back of the line; older than a day so it is not counted as sent.
+                # If the whole library folder is missing (a mount is down), leave the records alone
+                if any(path.startswith(r) and os.path.isdir(r) for r, _ in self.t_libs):
+                    self.state.q("UPDATE files SET transcode_at=? WHERE path=?", (day - 1, path))
                 continue
             try:
                 self.unmanic.queue(path, lib)
